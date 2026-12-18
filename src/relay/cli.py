@@ -1,7 +1,7 @@
 import argparse
 import asyncio
 import signal
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, cast
@@ -22,6 +22,7 @@ from relay.metrics import Metrics
 from relay.ratelimit import TokenBucketLimiter
 from relay.reaper import Reaper
 from relay.redis_broker import RedisStreamsBroker
+from relay.resilience import Backoff, guarded
 from relay.scheduler import Scheduler
 from relay.store import PostgresStore
 from relay.worker import Handler, Worker
@@ -119,6 +120,17 @@ async def _serve(server: uvicorn.Server, stop: asyncio.Event) -> None:
         await asyncio.gather(shutdown, return_exceptions=True)
 
 
+async def until_ready(
+    name: str, stop: asyncio.Event, step: Callable[[], Awaitable[object]]
+) -> bool:
+    """Retry a startup step while its backend is unreachable; False if stopped first."""
+    backoff = Backoff()
+    while not stop.is_set():
+        if await guarded(name, stop, backoff, step):
+            return True
+    return False
+
+
 async def run(args: argparse.Namespace, settings: Settings) -> None:
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -129,7 +141,8 @@ async def run(args: argparse.Namespace, settings: Settings) -> None:
     try:
         async with AsyncConnectionPool(settings.postgres_dsn, open=False) as pool:
             store = PostgresStore(pool)
-            await store.create_schema()
+            if not await until_ready("schema", stop, store.create_schema):
+                return
             broker = RedisStreamsBroker(redis)
             deduper = EnqueueDeduper(redis)
             registry = CollectorRegistry()
@@ -145,7 +158,8 @@ async def run(args: argparse.Namespace, settings: Settings) -> None:
                 server = _Server(uvicorn.Config(app, host=args.host, port=args.port))
                 await _serve(server, stop)
             elif args.command == "worker":
-                await ensure_effects_table(pool)
+                if not await until_ready("effects table", stop, lambda: ensure_effects_table(pool)):
+                    return
                 worker = Worker(
                     broker,
                     args.handler,

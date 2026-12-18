@@ -1,6 +1,9 @@
+import asyncio
+
+import psycopg
 import pytest
 
-from relay.cli import CronSpec, _cron_job, build_parser
+from relay.cli import CronSpec, _cron_job, build_parser, until_ready
 from relay.handlers import effect_handler, get_handler, noop_handler
 from relay.jobs import Job
 
@@ -96,3 +99,32 @@ def test_invalid_cron_options(capsys: pytest.CaptureFixture[str]) -> None:
             ["scheduler", "--cron", "a", "* * * * *", "x", "--cron", "a", "0 * * * *", "y"]
         )
     assert "duplicate name" in capsys.readouterr().err
+
+
+async def test_until_ready_retries_a_startup_step_until_the_backend_answers() -> None:
+    calls = 0
+
+    async def create_schema() -> None:
+        nonlocal calls
+        calls += 1
+        if calls < 3:
+            raise psycopg.OperationalError("connection refused")
+
+    assert await until_ready("schema", asyncio.Event(), create_schema)
+    assert calls == 3
+
+
+async def test_until_ready_gives_up_on_shutdown_and_surfaces_bugs() -> None:
+    stop = asyncio.Event()
+    stop.set()
+
+    async def unreachable() -> None:
+        raise AssertionError("must not run once stopped")
+
+    assert not await until_ready("schema", stop, unreachable)
+
+    async def broken() -> None:
+        raise ValueError("bug")
+
+    with pytest.raises(ValueError):
+        await until_ready("schema", asyncio.Event(), broken)

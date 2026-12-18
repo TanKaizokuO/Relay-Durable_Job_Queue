@@ -1,9 +1,9 @@
 import asyncio
-import contextlib
 from collections.abc import Sequence
 
 from relay.broker import Broker
 from relay.ports import DeadLetterStore, MetricsSink
+from relay.resilience import Backoff, guarded, sleep_or_stop
 
 
 class Reaper:
@@ -16,6 +16,7 @@ class Reaper:
         min_idle_ms: int = 30000,
         dead_letters: DeadLetterStore | None = None,
         metrics: MetricsSink | None = None,
+        backoff: Backoff | None = None,
     ) -> None:
         self._broker = broker
         self._queues = queues
@@ -23,6 +24,7 @@ class Reaper:
         self._min_idle_ms = min_idle_ms
         self._dead_letters = dead_letters
         self._metrics = metrics
+        self._backoff = backoff if backoff is not None else Backoff()
 
     async def run_once(self) -> int:
         handled = 0
@@ -46,6 +48,5 @@ class Reaper:
 
     async def run_forever(self, stop: asyncio.Event, interval_s: float = 5.0) -> None:
         while not stop.is_set():
-            await self.run_once()
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(stop.wait(), timeout=interval_s)
+            if await guarded("reaper", stop, self._backoff, self.run_once):
+                await sleep_or_stop(stop, interval_s)
