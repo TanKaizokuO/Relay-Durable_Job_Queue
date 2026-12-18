@@ -1,6 +1,6 @@
 # Relay: Durable Job Queue
 
-The build plan (scope, milestones, what to measure, Definition of Done) is in `PLAN.md`. Read it before starting work.
+Relay is a durable job queue (Redis streams broker, PostgreSQL store). `README.md` describes the design, configuration, delivery semantics and limitations; read it before starting work. Checks to run before a PR are in `.github/workflows/ci.yaml`.
 
 ## Agent skills
 
@@ -14,4 +14,4 @@ Default vocabulary: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-
 
 ### Domain docs
 
-Single-context: one `CONTEXT.md` and `docs/adr/` at the repo root. See `docs/agents/domain.md`.
+Single-context layout. `CONTEXT.md` and `docs/adr/` do not exist yet; create them when a term or decision needs recording. See `docs/agents/domain.md`.
