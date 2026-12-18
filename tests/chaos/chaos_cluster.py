@@ -63,6 +63,7 @@ async def _purge_redis(env: ChaosEnv) -> None:
     redis = Redis.from_url(env.redis_url)
     try:
         await redis.delete(*keys)
+        await redis.srem("relay:queues", env.queue)
     finally:
         await redis.aclose()
 
@@ -99,8 +100,11 @@ class Child:
 class Fleet:
     """Spawns `python -m relay worker|reaper` through the real CLI and env configuration."""
 
-    def __init__(self, env: ChaosEnv, *, visibility_ms: int, concurrency: int) -> None:
+    def __init__(
+        self, env: ChaosEnv, *, visibility_ms: int, concurrency: int, handler: str = "effect"
+    ) -> None:
         self._env = env
+        self._handler = handler
         self._visibility_ms = visibility_ms
         self._concurrency = concurrency
         self._ids = itertools.count(1)
@@ -108,14 +112,17 @@ class Fleet:
         self._log = tempfile.NamedTemporaryFile(prefix="relay-chaos-", suffix=".log")  # noqa: SIM115
         self.workers: list[Child] = []
         self.reaper: Child | None = None
+        self.scheduler: Child | None = None
 
-    def _spawn(self, role: str, *args: str, metrics_port: int | None = None) -> Child:
+    def _spawn(
+        self, role: str, *args: str, metrics_port: int | None = None, queue: str | None = None
+    ) -> Child:
         consumer = f"{role}-{next(self._ids)}"
         environment = {
             **os.environ,
             "RELAY_REDIS_URL": self._env.redis_url,
             "RELAY_POSTGRES_DSN": self._env.postgres_dsn,
-            "RELAY_QUEUE": self._env.queue,
+            "RELAY_QUEUE": queue if queue is not None else self._env.queue,
             "RELAY_CONSUMER": consumer,
             "RELAY_VISIBILITY_MS": str(self._visibility_ms),
         }
@@ -132,7 +139,7 @@ class Fleet:
         child = self._spawn(
             "worker",
             "--handler",
-            "effect",
+            self._handler,
             "--concurrency",
             str(self._concurrency),
             "--metrics-port",
@@ -142,9 +149,24 @@ class Fleet:
         self.workers.append(child)
         return child
 
-    def spawn_reaper(self) -> Child:
-        self.reaper = self._spawn("reaper")
+    def spawn_reaper(self, *, all_queues: bool = False) -> Child:
+        """Start a reaper limited to the run's queue, or with default settings if `all_queues`.
+
+        The default reaper discovers every queue in Redis and ignores RELAY_QUEUE, which is
+        set to a different queue here to prove it.
+        """
+        port = _free_port()
+        args = ["--metrics-port", str(port)]
+        if not all_queues:
+            args += ["--queue", self._env.queue]
+        queue = "unrelated" if all_queues else None
+        self.reaper = self._spawn("reaper", *args, metrics_port=port, queue=queue)
         return self.reaper
+
+    def spawn_scheduler(self) -> Child:
+        """Retries wait in the scheduled set, so jobs that fail need a scheduler to return."""
+        self.scheduler = self._spawn("scheduler")
+        return self.scheduler
 
     def kill(self, child: Child) -> None:
         """SIGKILL the process, reap it and forget it; the caller spawns any replacement."""
@@ -156,7 +178,8 @@ class Fleet:
             self.workers.remove(child)
 
     def _children(self) -> list[Child]:
-        return [*self.workers, *([self.reaper] if self.reaper is not None else [])]
+        extra = [child for child in (self.reaper, self.scheduler) if child is not None]
+        return [*self.workers, *extra]
 
     def check_alive(self) -> None:
         """Fail fast when a process we did not kill exits on its own."""
@@ -190,9 +213,9 @@ class Fleet:
 
 @asynccontextmanager
 async def running_fleet(
-    env: ChaosEnv, *, visibility_ms: int, concurrency: int
+    env: ChaosEnv, *, visibility_ms: int, concurrency: int, handler: str = "effect"
 ) -> AsyncIterator[Fleet]:
-    fleet = Fleet(env, visibility_ms=visibility_ms, concurrency=concurrency)
+    fleet = Fleet(env, visibility_ms=visibility_ms, concurrency=concurrency, handler=handler)
     try:
         yield fleet
     finally:

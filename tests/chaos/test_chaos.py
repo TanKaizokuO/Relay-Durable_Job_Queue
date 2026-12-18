@@ -77,6 +77,8 @@ class _Run:
         self.stream = f"relay:{env.queue}:{Priority.NORMAL}"
         self.redeliveries = 0
         self.worker_kills = 0
+        self.good_ids: list[UUID] = []
+        self.poison_ids: list[UUID] = []
 
     async def enqueue(self, count: int) -> None:
         # max_attempts is far above any plausible kill count so the reaper never dead-letters.
@@ -84,7 +86,35 @@ class _Run:
             Job(queue=self.env.queue, max_attempts=1000, payload={"n": n}) for n in range(count)
         ]
         self.env.job_ids.extend(job.id for job in jobs)
+        self.good_ids.extend(job.id for job in jobs)
         await asyncio.gather(*(self.broker.enqueue(job) for job in jobs))
+
+    async def enqueue_poison(self, count: int) -> None:
+        """Jobs whose handler always fails; with 3 attempts each must end in the DLQ."""
+        jobs = [
+            Job(queue=self.env.queue, max_attempts=3, payload={"poison": True})
+            for _ in range(count)
+        ]
+        self.env.job_ids.extend(job.id for job in jobs)
+        self.poison_ids.extend(job.id for job in jobs)
+        await asyncio.gather(*(self.broker.enqueue(job) for job in jobs))
+
+    async def dead_poison(self) -> list[str]:
+        """Problems with the poison jobs once the deadline passes; empty when all are dead."""
+        while True:
+            views = await asyncio.gather(*(self.broker.get(job_id) for job_id in self.poison_ids))
+            cursor = await self.db.execute("SELECT job_id FROM dead_letters")
+            dead_rows = {cast(UUID, row[0]) for row in await cursor.fetchall()}
+            problems = [
+                f"poison job {job_id} is {view.status if view else None}, "
+                f"dead-letter row: {job_id in dead_rows}"
+                for job_id, view in zip(self.poison_ids, views, strict=True)
+                if view is None or view.status is not Status.DEAD or job_id not in dead_rows
+            ]
+            if not problems or time.monotonic() > self.deadline:
+                return problems
+            self.fleet.check_alive()
+            await asyncio.sleep(0.25)
 
     async def completed(self) -> int:
         cursor = await self.db.execute("SELECT count(*) FROM completions")
@@ -127,14 +157,14 @@ class _Run:
         self.redeliveries += len(orphaned)
         self.fleet.spawn_worker()
 
-    def kill_reaper(self) -> None:
+    def kill_reaper(self, *, all_queues: bool = False) -> None:
         assert self.fleet.reaper is not None
         self.fleet.kill(self.fleet.reaper)
-        self.fleet.spawn_reaper()
+        self.fleet.spawn_reaper(all_queues=all_queues)
 
     async def unsettled(self) -> list[UUID]:
         """Job ids whose Redis state is not SUCCEEDED once the deadline passes."""
-        remaining = list(self.env.job_ids)
+        remaining = list(self.good_ids)
         while True:
             views = await asyncio.gather(*(self.broker.get(job_id) for job_id in remaining))
             remaining = [
@@ -152,16 +182,18 @@ class _Run:
         return [cast(UUID, row[0]) for row in await cursor.fetchall()]
 
     async def invariants(self, unsettled: list[UUID]) -> list[str]:
-        expected = set(self.env.job_ids)
+        expected = set(self.good_ids)
         completed = await self.ids("SELECT job_id FROM completions")
         effects = await self.ids("SELECT job_id FROM effects")
         pending = await cast(Awaitable[dict[str, int]], self.redis.xpending(self.stream, _GROUP))
+        poison = set(self.poison_ids)
         failures = {
             "jobs lost (no completion row)": len(expected - set(completed)),
             "completion rows for unknown jobs": len(set(completed) - expected),
             "duplicate effects": len(effects) - len(set(effects)),
             "jobs completed without an effect": len(expected - set(effects)),
             "effects for unknown jobs": len(set(effects) - expected),
+            "effects or completions for poison jobs": len(poison & (set(effects) | set(completed))),
             "jobs not SUCCEEDED in Redis": len(unsettled),
             "deliveries still pending in Redis": pending["pending"],
         }
@@ -183,6 +215,9 @@ async def run_scenario(
     reaper_kills: int,
     seed: int,
     deadline_s: float,
+    handler: str = "effect",
+    poison: int = 0,
+    all_queues_reaper: bool = False,
 ) -> Summary:
     started = time.monotonic()
     redis = Redis.from_url(env.redis_url)
@@ -190,12 +225,22 @@ async def run_scenario(
         async with (
             await psycopg.AsyncConnection.connect(env.postgres_dsn, autocommit=True) as db,
             running_fleet(
-                env, visibility_ms=_VISIBILITY_MS, concurrency=_WORKER_CONCURRENCY
+                env, visibility_ms=_VISIBILITY_MS, concurrency=_WORKER_CONCURRENCY, handler=handler
             ) as fleet,
         ):
             run = _Run(env, fleet, redis, db, random.Random(seed), started + deadline_s)
             try:
-                return await _drive(run, jobs, workers, worker_kills, reaper_kills, seed, started)
+                return await _drive(
+                    run,
+                    jobs,
+                    workers,
+                    worker_kills,
+                    reaper_kills,
+                    seed,
+                    started,
+                    poison,
+                    all_queues_reaper,
+                )
             except AssertionError as exc:
                 raise AssertionError(
                     f"{exc}\nseed={seed}\nchild output tail:\n{fleet.log_tail()}"
@@ -212,9 +257,13 @@ async def _drive(
     reaper_kills: int,
     seed: int,
     started: float,
+    poison: int,
+    all_queues_reaper: bool,
 ) -> Summary:
     fleet = run.fleet
-    fleet.spawn_reaper()
+    fleet.spawn_reaper(all_queues=all_queues_reaper)
+    if poison:
+        fleet.spawn_scheduler()
     initial = [fleet.spawn_worker() for _ in range(workers)]
     await fleet.wait_listening(initial, run.deadline)
 
@@ -222,13 +271,15 @@ async def _drive(
     killed_reaper = 0
     for index, size in enumerate(_waves(jobs, worker_kills + 1)):
         await run.enqueue(size)
+        if index == 0:
+            await run.enqueue_poison(poison)
         enqueued += size
         if index == worker_kills:
             break
         if not await run.wait_completed(enqueued - round(size * (1 - _KILL_AFTER_FRACTION))):
             break
         if killed_reaper < reaper_kills and index == worker_kills // 2:
-            run.kill_reaper()
+            run.kill_reaper(all_queues=all_queues_reaper)
             killed_reaper += 1
         victim = await run.pick_victim()
         if victim is None:
@@ -237,7 +288,7 @@ async def _drive(
 
     await run.wait_completed(jobs)
     unsettled = await run.unsettled()
-    failures = await run.invariants(unsettled)
+    failures = await run.invariants(unsettled) + await run.dead_poison()
     assert not failures, "; ".join(failures)
     return Summary(
         jobs=jobs,
@@ -283,4 +334,39 @@ async def test_chaos_quick(env: ChaosEnv) -> None:
         seed=_seed(),
         deadline_s=90,
     )
+    print(summary.line())
+
+
+async def test_chaos_kills_land_mid_job_and_poison_jobs_are_dead_lettered(env: ChaosEnv) -> None:
+    """Every handler holds its job for 150 ms, so a kill orphans jobs that are running."""
+    summary = await run_scenario(
+        env,
+        jobs=300,
+        workers=3,
+        worker_kills=3,
+        reaper_kills=1,
+        seed=_seed(),
+        deadline_s=120,
+        handler="effect:150",
+        poison=3,
+    )
+    assert summary.redeliveries > 0
+    print(summary.line())
+
+
+async def test_chaos_default_reaper_recovers_a_job_on_a_non_default_queue(env: ChaosEnv) -> None:
+    """A default reaper finds queue `emails-*` in Redis even though RELAY_QUEUE names another."""
+    env.queue = f"emails-{env.queue.removeprefix('chaos-')}"
+    summary = await run_scenario(
+        env,
+        jobs=60,
+        workers=2,
+        worker_kills=2,
+        reaper_kills=0,
+        seed=_seed(),
+        deadline_s=90,
+        handler="effect:300",
+        all_queues_reaper=True,
+    )
+    assert summary.redeliveries > 0
     print(summary.line())
