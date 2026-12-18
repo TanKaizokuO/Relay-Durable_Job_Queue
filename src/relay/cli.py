@@ -139,7 +139,9 @@ async def run(args: argparse.Namespace, settings: Settings) -> None:
 
     redis = Redis.from_url(settings.redis_url)
     try:
-        async with AsyncConnectionPool(settings.postgres_dsn, open=False) as pool:
+        async with AsyncConnectionPool(
+            settings.postgres_dsn, open=False, check=AsyncConnectionPool.check_connection
+        ) as pool:
             store = PostgresStore(pool)
             if not await until_ready("schema", stop, store.create_schema):
                 return
