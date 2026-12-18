@@ -1,5 +1,6 @@
 services:
   redis:
+    restart: unless-stopped
     image: redis:7-alpine
     command: [redis-server, --appendonly, "yes"]
     volumes:
@@ -10,6 +11,7 @@ services:
       timeout: 2s
       retries: 30
   postgres:
+    restart: unless-stopped
     image: postgres:16-alpine
     environment:
       POSTGRES_USER: relay
@@ -23,6 +25,7 @@ services:
       timeout: 2s
       retries: 30
   api:
+    restart: unless-stopped
     image: relay:local
     build: .
     command: python -m relay api --host 0.0.0.0
@@ -37,6 +40,7 @@ services:
     ports:
       - "8000:8000"
   worker:
+    restart: unless-stopped
     image: relay:local
     build: .
     command: python -m relay worker --handler noop --concurrency 16
@@ -47,25 +51,31 @@ services:
     deploy:
       replicas: 4
   reaper:
+    restart: unless-stopped
     image: relay:local
     build: .
     command: python -m relay reaper
     environment: *relay_environment
     depends_on: *relay_dependencies
+    expose:
+      - "9100"
   scheduler:
+    restart: unless-stopped
     image: relay:local
     build: .
     command: python -m relay scheduler
     environment: *relay_environment
     depends_on: *relay_dependencies
   prometheus:
-    image: prom/prometheus
+    restart: unless-stopped
+    image: prom/prometheus:v3.17.0
     ports:
       - "9090:9090"
     volumes:
       - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
   grafana:
-    image: grafana/grafana
+    restart: unless-stopped
+    image: grafana/grafana:13.4.0
     environment:
       GF_AUTH_ANONYMOUS_ENABLED: "true"
       GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer

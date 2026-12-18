@@ -30,8 +30,10 @@ end
 _ENQUEUE = (
     _SCHEDULE
     + """
-local key, stream, held, index, sequence = unpack(KEYS)
+local key, stream, held, index, sequence, registry = unpack(KEYS)
 local id, queue, priority, json, attempts, run_at, now, status = unpack(ARGV)
+-- Register the queue even for a repeated id, so the reaper can always find it.
+redis.call('SADD', registry, queue)
 if redis.call('EXISTS', key) == 1 then return end
 if status == 'queued' then
     redis.call('XADD', stream, '*', 'id', id)
@@ -124,8 +126,14 @@ _HEARTBEAT = (
 local key, stream = unpack(KEYS)
 local group, receipt, consumer = unpack(ARGV)
 local entry = owned_entry(key, stream, receipt, consumer)
-if not entry then return end
-redis.call('XCLAIM', stream, group, consumer, 0, entry, 'IDLE', 0, 'JUSTID')
+if not entry then return 0 end
+local claimed = redis.pcall('XCLAIM', stream, group, consumer, 0, entry, 'IDLE', 0, 'JUSTID')
+if claimed.err then
+    -- A lost consumer group means the lease is gone too.
+    if string.sub(claimed.err, 1, 7) == 'NOGROUP' then return 0 end
+    return claimed
+end
+return 1
 """
 )
 
@@ -134,15 +142,17 @@ _SETTLE = (
     + _OWNER
     + """
 local key, stream, held, index, sequence = unpack(KEYS)
-local group, receipt, consumer, status, error, now, run_at, queue, id = unpack(ARGV)
+local group, receipt, consumer, status, error, now, run_at, queue, id, refund = unpack(ARGV)
 local entry = owned_entry(key, stream, receipt, consumer)
 if not entry then return end
 if status == 'scheduled' then
     schedule(held, index, sequence, queue, id, run_at)
     redis.call('HSET', key, 'run_at', run_at)
+    if refund == '1' then redis.call('HINCRBY', key, 'attempts', -1) end
 elseif status == 'queued' then
     redis.call('XADD', stream, '*', 'id', id)
     redis.call('HSET', key, 'run_at', now)
+    if refund == '1' then redis.call('HINCRBY', key, 'attempts', -1) end
 else
     redis.call('HSET', key, 'completed_at', now)
     if status == 'dead' then redis.call('HSET', key, 'error', error) end
@@ -236,6 +246,7 @@ class RedisStreamsBroker:
         self._job_prefix = f"{prefix}:job:"
         self._schedule_index = f"{prefix}:scheduled-queues"
         self._schedule_sequence = f"{prefix}:schedule-sequence"
+        self._queue_registry = f"{prefix}:queues"
         self._enqueue = redis.register_script(_ENQUEUE)
         self._dequeue = redis.register_script(_DEQUEUE)
         self._reclaim = redis.register_script(_RECLAIM)
@@ -266,7 +277,7 @@ class RedisStreamsBroker:
         now = self.now()
         status = Status.QUEUED if job.run_at <= now else Status.SCHEDULED
         await self._enqueue(
-            keys=self._job_keys(job.id, job.queue, job.priority),
+            keys=[*self._job_keys(job.id, job.queue, job.priority), self._queue_registry],
             args=[
                 str(job.id),
                 job.queue,
@@ -307,17 +318,27 @@ class RedisStreamsBroker:
     async def ack(self, delivery: Delivery) -> None:
         await self._finish(delivery, Status.SUCCEEDED)
 
-    async def retry(self, delivery: Delivery, delay_s: float) -> None:
-        await self._finish(delivery, Status.SCHEDULED, delay_s=delay_s)
+    async def retry(
+        self, delivery: Delivery, delay_s: float, *, refund_attempt: bool = False
+    ) -> None:
+        await self._finish(
+            delivery, Status.SCHEDULED, delay_s=delay_s, refund_attempt=refund_attempt
+        )
 
     async def dead(self, delivery: Delivery, error: str) -> None:
         await self._finish(delivery, Status.DEAD, error=error)
 
-    async def release(self, delivery: Delivery) -> None:
-        await self._finish(delivery, Status.QUEUED)
+    async def release(self, delivery: Delivery, *, refund_attempt: bool = False) -> None:
+        await self._finish(delivery, Status.QUEUED, refund_attempt=refund_attempt)
 
     async def _finish(
-        self, delivery: Delivery, status: Status, *, delay_s: float = 0, error: str = ""
+        self,
+        delivery: Delivery,
+        status: Status,
+        *,
+        delay_s: float = 0,
+        error: str = "",
+        refund_attempt: bool = False,
     ) -> None:
         job = delivery.job
         now = self.now()
@@ -333,17 +354,19 @@ class RedisStreamsBroker:
                 now + delay_s,
                 delivery.queue,
                 str(job.id),
+                int(refund_attempt),
             ],
         )
 
-    async def heartbeat(self, delivery: Delivery) -> None:
-        await self._heartbeat(
+    async def heartbeat(self, delivery: Delivery) -> bool:
+        held = await self._heartbeat(
             keys=[
                 f"{self._job_prefix}{delivery.job.id}",
                 self._stream(delivery.queue, delivery.job.priority),
             ],
             args=[self._group, delivery.receipt, delivery.consumer],
         )
+        return bool(held)
 
     async def promote_due(self) -> int:
         total = 0
@@ -412,3 +435,7 @@ class RedisStreamsBroker:
 
     async def depth(self, queue: str) -> int:
         return cast(int, await self._depth(keys=self._streams(queue), args=[self._group]))
+
+    async def queues(self) -> list[str]:
+        members = await cast(Awaitable[set[_Text]], self._redis.smembers(self._queue_registry))
+        return sorted(_text(member) for member in members)

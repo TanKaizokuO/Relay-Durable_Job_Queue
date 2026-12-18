@@ -38,6 +38,16 @@ jobs:
       - run: docker compose config --quiet
       - run: uv run --locked pytest --cov=relay --cov-report=term-missing --cov-fail-under=85
 
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v7
+      - run: uv build
+      - run: docker build --tag relay:ci .
+      - run: docker compose config --quiet
+
   chaos:
     runs-on: ubuntu-latest
     timeout-minutes: 15

@@ -36,6 +36,9 @@ class InMemoryStore:
             del self._in_flight[job_id]
             finished.set_result(None)
 
+    async def is_complete(self, job: Job) -> bool:
+        return job.id in self._completed
+
     async def add(self, job: Job, error: str) -> None:
         if job.id not in self._dead_letters:
             self._dead_letters[job.id] = DeadLetter(

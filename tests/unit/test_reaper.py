@@ -64,3 +64,18 @@ async def test_reaper_run_forever_stops_promptly() -> None:
     await asyncio.sleep(0)
     stop.set()
     await asyncio.wait_for(task, timeout=1)
+
+
+async def test_reaper_covers_every_queue_by_default_and_can_be_limited() -> None:
+    clock = Clock()
+    broker = MemoryBroker(clock)
+    jobs = [Job(queue=name, created_at=0) for name in ("default", "emails", "billing")]
+    for job in jobs:
+        await broker.enqueue(job)
+        assert await broker.dequeue(job.queue, "dead-worker") is not None
+    clock.now = 10
+    assert await Reaper(broker, ["emails"], min_idle_ms=1000).run_once() == 1
+    assert await Reaper(broker, min_idle_ms=1000).run_once() == 2
+    for job in jobs:
+        view = await broker.get(job.id)
+        assert view is not None and view.status == Status.QUEUED

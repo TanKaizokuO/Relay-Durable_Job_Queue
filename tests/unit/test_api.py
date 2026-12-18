@@ -2,11 +2,12 @@ import asyncio
 from uuid import UUID, uuid4
 
 import httpx
+import pytest
 from fastapi import FastAPI
 
 from relay.api import create_app
 from relay.broker import MemoryBroker
-from relay.jobs import Job, Priority, Status
+from relay.jobs import Job, JobView, Priority, Status
 from relay.memory import InMemoryDeduper, InMemoryLimiter, InMemoryStore, RecordingMetrics
 
 
@@ -141,3 +142,114 @@ async def test_metrics_are_served_as_prometheus_text() -> None:
         assert response.status_code == 200
         assert response.headers["Content-Type"].startswith("text/plain;")
         assert response.text == sample
+
+
+class _FlakyEnqueue(MemoryBroker):
+    """Fails the first enqueue; optionally yields first so requests interleave."""
+
+    def __init__(self, failures: int = 0, *, yield_first: bool = False) -> None:
+        super().__init__(clock=lambda: 100.0)
+        self.failures = failures
+        self.yield_first = yield_first
+
+    async def enqueue(self, job: Job) -> None:
+        if self.yield_first:
+            await asyncio.sleep(0)
+        if self.failures > 0:
+            self.failures -= 1
+            raise ConnectionError("redis is restarting")
+        await super().enqueue(job)
+
+    async def get(self, job_id: UUID) -> JobView | None:
+        if self.yield_first:
+            await asyncio.sleep(0)
+        return await super().get(job_id)
+
+
+async def test_failed_enqueue_does_not_strand_the_idempotency_key() -> None:
+    broker = _FlakyEnqueue(failures=1)
+    metrics = RecordingMetrics()
+    app = create_app(broker, deduper=InMemoryDeduper(), metrics=metrics)
+    async with _client(app) as client:
+        body = {"idempotency_key": "k", "payload": {"n": 1}}
+        with pytest.raises(ConnectionError):
+            await client.post("/jobs", json=body)
+        retry = await client.post("/jobs", json=body)
+        again = await client.post("/jobs", json=body)
+
+    assert retry.status_code == again.status_code == 202
+    job_id = UUID(retry.json()["id"])
+    assert retry.json()["duplicate"] is False
+    assert again.json() == {"id": str(job_id), "duplicate": True}
+    view = await broker.get(job_id)
+    assert view is not None and view.job.payload == {"n": 1}
+    assert await broker.depth("default") == 1
+    assert metrics.calls.count(("job_enqueued", "default")) == 1
+
+
+async def test_concurrent_requests_with_one_key_enqueue_one_job_even_when_one_fails() -> None:
+    broker = _FlakyEnqueue(failures=1, yield_first=True)
+    app = create_app(broker, deduper=InMemoryDeduper())
+    async with _client(app) as client:
+        body = {"idempotency_key": "k"}
+        results = await asyncio.gather(
+            client.post("/jobs", json=body),
+            client.post("/jobs", json=body),
+            client.post("/jobs", json=body),
+            return_exceptions=True,
+        )
+    responses = [result for result in results if isinstance(result, httpx.Response)]
+    assert all(response.status_code == 202 for response in responses)
+    assert responses  # at least the duplicates answered
+    ids = {response.json()["id"] for response in responses}
+    assert len(ids) == 1
+    # Every answered request names a job that exists, and there is exactly one.
+    assert await broker.get(UUID(ids.pop())) is not None
+    assert await broker.depth("default") == 1
+
+
+async def test_concurrent_requests_with_one_key_enqueue_one_job() -> None:
+    broker = _FlakyEnqueue(yield_first=True)
+    app = create_app(broker, deduper=InMemoryDeduper())
+    async with _client(app) as client:
+        responses = await asyncio.gather(
+            *(client.post("/jobs", json={"idempotency_key": "k"}) for _ in range(5))
+        )
+    assert {response.json()["id"] for response in responses} == {responses[0].json()["id"]}
+    assert sorted(response.json()["duplicate"] for response in responses).count(False) >= 1
+    assert await broker.depth("default") == 1
+
+
+async def test_failed_enqueue_leaves_the_dead_letter_replayable() -> None:
+    broker = _FlakyEnqueue(failures=1)
+    store = InMemoryStore()
+    job = Job(queue="billing", max_attempts=3, attempts=3, created_at=1.0, run_at=1.0)
+    await store.add(job, "boom")
+    path = f"/dlq/{job.id}/replay"
+    async with _client(create_app(broker, dead_letters=store)) as client:
+        with pytest.raises(ConnectionError):
+            await client.post(path)
+        letter = await store.get(job.id)
+        assert letter is not None and letter.replayed_at is None
+        assert await broker.depth("billing") == 0
+
+        replay = await client.post(path)
+        assert replay.status_code == 202
+        assert (await client.post(path)).status_code == 409
+
+    assert await broker.depth("billing") == 1
+    letter = await store.get(job.id)
+    assert letter is not None and letter.replayed_at is not None
+
+
+async def test_concurrent_replays_that_interleave_enqueue_one_job() -> None:
+    broker = _FlakyEnqueue(yield_first=True)
+    store = InMemoryStore()
+    job = Job(queue="billing", max_attempts=3, attempts=3, created_at=1.0, run_at=1.0)
+    await store.add(job, "boom")
+    path = f"/dlq/{job.id}/replay"
+    async with _client(create_app(broker, dead_letters=store)) as client:
+        results = await asyncio.gather(*(client.post(path) for _ in range(4)))
+    codes = sorted(response.status_code for response in results)
+    assert codes == [202, 409, 409, 409]
+    assert await broker.depth("billing") == 1

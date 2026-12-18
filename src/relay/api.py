@@ -1,6 +1,6 @@
 from math import ceil
 from typing import Annotated
-from uuid import UUID, uuid4
+from uuid import UUID, uuid5
 
 from fastapi import FastAPI, Header, HTTPException, Response
 from prometheus_client import CONTENT_TYPE_LATEST
@@ -9,6 +9,8 @@ from pydantic import BaseModel, Field
 from relay.broker import Broker
 from relay.jobs import Job, Priority, Status
 from relay.ports import DeadLetterStore, Deduper, Limiter, MetricsSink
+
+_REPLAY_NAMESPACE = UUID("6f1f3f0e-7b5c-4a53-9a55-0a1d5c1d4e11")
 
 
 class _JobRequest(BaseModel):
@@ -89,7 +91,13 @@ def create_app(
         if deduper is not None and job.idempotency_key is not None:
             existing_id = await deduper.claim(job.idempotency_key, job.id)
             if existing_id != job.id:
-                return _Submission(id=existing_id, duplicate=True)
+                if await broker.get(existing_id) is not None:
+                    return _Submission(id=existing_id, duplicate=True)
+                # The request that claimed the key may have failed before its job reached
+                # the broker. Enqueue under the claimed ID: enqueueing is idempotent per ID,
+                # so a request racing the first one still yields exactly one job.
+                await enqueue(job.model_copy(update={"id": existing_id}))
+                return _Submission(id=existing_id, duplicate=False)
 
         await enqueue(job)
         return _Submission(id=job.id, duplicate=False)
@@ -129,15 +137,24 @@ def create_app(
         letter = await dead_letters.get(job_id)
         if letter is None:
             raise HTTPException(status_code=404, detail="Dead letter not found")
-        # Claim the replay before enqueueing so concurrent requests cannot replay twice.
-        if not await dead_letters.mark_replayed(job_id):
+        if letter.replayed_at is not None:
             raise HTTPException(status_code=409, detail="Dead letter already replayed")
 
+        # The replay's ID is derived from the letter and the letter is marked only after the
+        # enqueue succeeded. A failed enqueue leaves the letter replayable, and requests that
+        # race each other enqueue the same job once (enqueueing is idempotent per ID).
         now = broker.now()
         replayed = letter.job.model_copy(
-            update={"id": uuid4(), "attempts": 0, "created_at": now, "run_at": now}
+            update={
+                "id": uuid5(_REPLAY_NAMESPACE, str(job_id)),
+                "attempts": 0,
+                "created_at": now,
+                "run_at": now,
+            }
         )
         await enqueue(replayed)
+        if not await dead_letters.mark_replayed(job_id):
+            raise HTTPException(status_code=409, detail="Dead letter already replayed")
         return _JobId(id=replayed.id)
 
     @app.get("/metrics", response_class=Response)

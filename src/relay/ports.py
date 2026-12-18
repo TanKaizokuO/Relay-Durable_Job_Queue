@@ -33,7 +33,15 @@ class Limiter(Protocol):
 
 class CompletionStore(Protocol):
     async def execute_once(self, job: Job, effect: Callable[[], Awaitable[None]]) -> bool:
-        """Run the effect and record completion atomically, or return False if already done."""
+        """Run the effect and record completion atomically, or return False if already done.
+
+        Whatever the effect raises propagates unchanged. A failure of the store itself
+        must be raised as ``InfrastructureError`` so it is not mistaken for the effect's.
+        """
+        ...
+
+    async def is_complete(self, job: Job) -> bool:
+        """Return whether the job's completion was recorded."""
         ...
 
 

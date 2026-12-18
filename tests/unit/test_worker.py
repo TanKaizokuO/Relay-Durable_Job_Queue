@@ -98,9 +98,10 @@ async def test_worker_heartbeats_while_handler_waits() -> None:
     heartbeat = asyncio.Event()
 
     class ObservedBroker(MemoryBroker):
-        async def heartbeat(self, delivery: Delivery) -> None:
-            await super().heartbeat(delivery)
+        async def heartbeat(self, delivery: Delivery) -> bool:
+            held = await super().heartbeat(delivery)
             heartbeat.set()
+            return held
 
     broker = ObservedBroker()
     job = Job()

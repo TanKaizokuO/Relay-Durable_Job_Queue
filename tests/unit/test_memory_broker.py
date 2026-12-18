@@ -226,3 +226,27 @@ async def test_duplicate_enqueue_and_mutable_snapshots_cannot_change_queued_job(
     view = await broker.get(job.id)
     assert view is not None and view.job.payload == {"items": ["original"]}
     assert await broker.dequeue("default", "worker") is None
+
+
+async def test_heartbeat_reports_whether_the_lease_is_still_held() -> None:
+    broker = MemoryBroker(clock=lambda: 100.0)
+    job = Job(created_at=0, run_at=0)
+    await broker.enqueue(job)
+    delivery = await broker.dequeue("default", "worker")
+    assert delivery is not None
+    assert await broker.heartbeat(delivery) is True
+    await broker.release(delivery)
+    assert await broker.heartbeat(delivery) is False
+
+
+async def test_release_can_refund_the_attempt_of_a_delivery_that_never_ran() -> None:
+    broker = MemoryBroker(clock=lambda: 100.0)
+    job = Job(created_at=0, run_at=0)
+    await broker.enqueue(job)
+    delivery = await broker.dequeue("default", "worker")
+    assert delivery is not None and delivery.job.attempts == 1
+    await broker.release(delivery, refund_attempt=True)
+    view = await broker.get(job.id)
+    assert view is not None and view.status is Status.QUEUED and view.job.attempts == 0
+    again = await broker.dequeue("default", "worker")
+    assert again is not None and again.job.attempts == 1

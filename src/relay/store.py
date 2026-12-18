@@ -10,12 +10,14 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
+import psycopg
 from psycopg import AsyncConnection
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
 from relay.jobs import Job
 from relay.ports import DeadLetter
+from relay.resilience import InfrastructureError, is_transient
 
 _transaction: ContextVar[AsyncConnection[Any]] = ContextVar("relay_transaction")
 
@@ -58,20 +60,52 @@ class PostgresStore:
             )
 
     async def execute_once(self, job: Job, effect: Callable[[], Awaitable[None]]) -> bool:
-        async with self.pool.connection() as connection, connection.transaction():
-            cursor = await connection.execute(
-                "INSERT INTO completions (job_id) VALUES (%s) "
-                "ON CONFLICT (job_id) DO NOTHING RETURNING job_id",
-                (job.id,),
-            )
-            if await cursor.fetchone() is None:
-                return False
-            token = _transaction.set(connection)
-            try:
-                await effect()
-            finally:
-                _transaction.reset(token)
-            return True
+        """Run the effect and record completion in one transaction.
+
+        An error the effect raises propagates unchanged, unless it is a database error
+        on the effect's own connection and that connection is gone: then PostgreSQL
+        failed, not the effect, and ``InfrastructureError`` is raised. Any other
+        transient error (no connection, a lost commit) is PostgreSQL's too.
+        """
+        effect_error: Exception | None = None
+        try:
+            async with self.pool.connection() as connection, connection.transaction():
+                cursor = await connection.execute(
+                    "INSERT INTO completions (job_id) VALUES (%s) "
+                    "ON CONFLICT (job_id) DO NOTHING RETURNING job_id",
+                    (job.id,),
+                )
+                if await cursor.fetchone() is None:
+                    return False
+                token = _transaction.set(connection)
+                try:
+                    await effect()
+                except Exception as exc:
+                    effect_error = exc
+                    if isinstance(exc, psycopg.Error) and (connection.closed or connection.broken):
+                        raise InfrastructureError("lost the connection during the effect") from exc
+                    raise
+                finally:
+                    _transaction.reset(token)
+                return True
+        except InfrastructureError:
+            raise
+        except Exception as exc:
+            if exc is not effect_error and is_transient(exc):
+                raise InfrastructureError("completion store unavailable") from exc
+            raise
+
+    async def is_complete(self, job: Job) -> bool:
+        try:
+            async with self.pool.connection() as connection:
+                cursor = await connection.execute(
+                    "SELECT 1 FROM completions WHERE job_id = %s", (job.id,)
+                )
+                return await cursor.fetchone() is not None
+        except Exception as exc:
+            if is_transient(exc):
+                raise InfrastructureError("completion store unavailable") from exc
+            raise
 
     async def add(self, job: Job, error: str) -> None:
         async with self.pool.connection() as connection:

@@ -22,11 +22,21 @@ class Broker(Protocol):
 
     async def ack(self, delivery: Delivery) -> None: ...
 
-    async def retry(self, delivery: Delivery, delay_s: float) -> None: ...
+    async def retry(
+        self, delivery: Delivery, delay_s: float, *, refund_attempt: bool = False
+    ) -> None:
+        """Run the job again after ``delay_s``.
+
+        ``refund_attempt`` gives back the attempt taken by dequeue; use it only when
+        the failure was Relay's own, not the handler's.
+        """
+        ...
 
     async def dead(self, delivery: Delivery, error: str) -> None: ...
 
-    async def heartbeat(self, delivery: Delivery) -> None: ...
+    async def heartbeat(self, delivery: Delivery) -> bool:
+        """Refresh the lease; return False when the delivery no longer holds it."""
+        ...
 
     async def promote_due(self) -> int: ...
 
@@ -34,11 +44,21 @@ class Broker(Protocol):
         self, queue: str, consumer: str, *, min_idle_ms: int, count: int = 100
     ) -> list[Delivery]: ...
 
-    async def release(self, delivery: Delivery) -> None: ...
+    async def release(self, delivery: Delivery, *, refund_attempt: bool = False) -> None:
+        """Return the delivery to the ready queue.
+
+        ``refund_attempt`` gives back the attempt taken by dequeue; use it only
+        when the handler never started.
+        """
+        ...
 
     async def get(self, job_id: UUID) -> JobView | None: ...
 
     async def depth(self, queue: str) -> int: ...
+
+    async def queues(self) -> list[str]:
+        """Every queue that has ever accepted a job, sorted by name."""
+        ...
 
 
 @dataclass(slots=True)
@@ -66,6 +86,7 @@ class MemoryBroker:
             lambda: defaultdict(dict)
         )
         self._scheduled: list[tuple[float, int, JobView]] = []
+        self._known_queues: set[str] = set()
         self._sequence = count()
         self._waiters: defaultdict[str, set[asyncio.Future[None]]] = defaultdict(set)
 
@@ -75,6 +96,7 @@ class MemoryBroker:
     async def enqueue(self, job: Job) -> None:
         if job.id in self._jobs:
             return
+        self._known_queues.add(job.queue)
         now = self.now()
         status = Status.QUEUED if job.run_at <= now else Status.SCHEDULED
         view = JobView(job=job.model_copy(deep=True), status=status, updated_at=now)
@@ -104,9 +126,13 @@ class MemoryBroker:
             pending.view.status = Status.SUCCEEDED
             pending.view.updated_at = pending.view.completed_at = now
 
-    async def retry(self, delivery: Delivery, delay_s: float) -> None:
+    async def retry(
+        self, delivery: Delivery, delay_s: float, *, refund_attempt: bool = False
+    ) -> None:
         if (pending := self._owned(delivery, remove=True)) is not None:
             now = self.now()
+            if refund_attempt:
+                pending.view.job.attempts -= 1
             pending.view.job.run_at = now + delay_s
             self._schedule(pending.view, now)
 
@@ -117,9 +143,11 @@ class MemoryBroker:
             pending.view.error = error
             pending.view.updated_at = pending.view.completed_at = now
 
-    async def heartbeat(self, delivery: Delivery) -> None:
-        if (pending := self._owned(delivery)) is not None:
-            pending.active_at = self.now()
+    async def heartbeat(self, delivery: Delivery) -> bool:
+        if (pending := self._owned(delivery)) is None:
+            return False
+        pending.active_at = self.now()
+        return True
 
     async def promote_due(self) -> int:
         now = self.now()
@@ -153,9 +181,11 @@ class MemoryBroker:
                     return claimed
         return claimed
 
-    async def release(self, delivery: Delivery) -> None:
+    async def release(self, delivery: Delivery, *, refund_attempt: bool = False) -> None:
         if (pending := self._owned(delivery, remove=True)) is not None:
             now = self.now()
+            if refund_attempt:
+                pending.view.job.attempts -= 1
             pending.view.job.run_at = now
             self._make_ready(pending.view, now)
 
@@ -166,6 +196,9 @@ class MemoryBroker:
     async def depth(self, queue: str) -> int:
         ready = self._ready.get(queue)
         return 0 if ready is None else sum(len(jobs) for jobs in ready.values())
+
+    async def queues(self) -> list[str]:
+        return sorted(self._known_queues)
 
     def _make_ready(self, view: JobView, now: float) -> None:
         view.status = Status.QUEUED
