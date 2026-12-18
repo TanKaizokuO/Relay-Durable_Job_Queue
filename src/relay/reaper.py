@@ -2,7 +2,7 @@ import asyncio
 from collections.abc import Sequence
 
 from relay.broker import Broker
-from relay.ports import DeadLetterStore, MetricsSink
+from relay.ports import CompletionStore, DeadLetterStore, MetricsSink
 from relay.resilience import Backoff, guarded, sleep_or_stop
 
 
@@ -15,6 +15,7 @@ class Reaper:
         consumer: str = "reaper",
         min_idle_ms: int = 30000,
         dead_letters: DeadLetterStore | None = None,
+        completions: CompletionStore | None = None,
         metrics: MetricsSink | None = None,
         backoff: Backoff | None = None,
     ) -> None:
@@ -23,6 +24,7 @@ class Reaper:
         self._consumer = consumer
         self._min_idle_ms = min_idle_ms
         self._dead_letters = dead_letters
+        self._completions = completions
         self._metrics = metrics
         self._backoff = backoff if backoff is not None else Backoff()
 
@@ -34,7 +36,11 @@ class Reaper:
             )
             for delivery in deliveries:
                 job = delivery.job
-                if job.attempts >= job.max_attempts:
+                if self._completions is not None and await self._completions.is_complete(job):
+                    # The effect committed but the acknowledgement was lost, for example in a
+                    # Redis restart; finish the job instead of dead-lettering finished work.
+                    await self._broker.ack(delivery)
+                elif job.attempts >= job.max_attempts:
                     error = "worker lost while processing final attempt"
                     if self._dead_letters is not None:
                         await self._dead_letters.add(job, error)

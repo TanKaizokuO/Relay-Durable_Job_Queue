@@ -16,6 +16,15 @@ log = logging.getLogger("relay")
 _RECOVERABLE_REDIS_REPLIES = ("NOGROUP", "LOADING", "MASTERDOWN")
 
 
+class InfrastructureError(Exception):
+    """Relay's own backend failed while it handled a job, not the job itself.
+
+    The completion store raises this for its own failures (an unreachable database,
+    a connection lost mid-transaction), so the worker can tell them apart from
+    errors raised by the job's handler. The original error is the ``__cause__``.
+    """
+
+
 def is_transient(exc: BaseException) -> bool:
     """Return whether the error comes from an unreachable or restarting backend.
 

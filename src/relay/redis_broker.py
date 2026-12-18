@@ -146,6 +146,7 @@ if not entry then return end
 if status == 'scheduled' then
     schedule(held, index, sequence, queue, id, run_at)
     redis.call('HSET', key, 'run_at', run_at)
+    if refund == '1' then redis.call('HINCRBY', key, 'attempts', -1) end
 elseif status == 'queued' then
     redis.call('XADD', stream, '*', 'id', id)
     redis.call('HSET', key, 'run_at', now)
@@ -314,8 +315,12 @@ class RedisStreamsBroker:
     async def ack(self, delivery: Delivery) -> None:
         await self._finish(delivery, Status.SUCCEEDED)
 
-    async def retry(self, delivery: Delivery, delay_s: float) -> None:
-        await self._finish(delivery, Status.SCHEDULED, delay_s=delay_s)
+    async def retry(
+        self, delivery: Delivery, delay_s: float, *, refund_attempt: bool = False
+    ) -> None:
+        await self._finish(
+            delivery, Status.SCHEDULED, delay_s=delay_s, refund_attempt=refund_attempt
+        )
 
     async def dead(self, delivery: Delivery, error: str) -> None:
         await self._finish(delivery, Status.DEAD, error=error)

@@ -11,6 +11,7 @@ from psycopg import AsyncConnection, sql
 from psycopg_pool import AsyncConnectionPool
 
 from relay.jobs import Job
+from relay.resilience import InfrastructureError
 from relay.store import PostgresStore, current_tx
 
 pytestmark = pytest.mark.integration
@@ -150,3 +151,52 @@ async def test_dead_letters_and_replay(
     assert replayed.replayed_at is not None
     assert replayed.replayed_at >= replayed.failed_at
     assert await instance.list() == [replayed]
+
+
+async def test_broken_effect_connection_is_an_outage_but_handler_errors_pass_through(
+    store: tuple[PostgresStore, AsyncConnectionPool[AsyncConnection[Any]]],
+) -> None:
+    instance, _ = store
+    job = Job()
+
+    async def lose_connection() -> None:
+        await current_tx().execute("SELECT pg_terminate_backend(pg_backend_pid())")
+
+    with pytest.raises(InfrastructureError):
+        await instance.execute_once(job, lose_connection)
+    assert await instance.is_complete(job) is False
+
+    async def outside_service_down() -> None:
+        raise ConnectionError("payment provider refused the connection")
+
+    with pytest.raises(ConnectionError):
+        await instance.execute_once(job, outside_service_down)
+
+    async def other_database_down() -> None:
+        raise psycopg.OperationalError("the customer's database is down")
+
+    with pytest.raises(psycopg.OperationalError) as caught:
+        await instance.execute_once(job, other_database_down)
+    assert not isinstance(caught.value, InfrastructureError)
+    assert await instance.is_complete(job) is False
+
+    async def fine() -> None:
+        pass
+
+    assert await instance.execute_once(job, fine) is True
+    assert await instance.is_complete(job) is True
+
+
+async def test_unreachable_database_is_an_outage(services: Services) -> None:
+    async with AsyncConnectionPool(
+        "postgresql://relay@127.0.0.1:1/relay", open=False, timeout=0.2
+    ) as pool:
+        instance = PostgresStore(pool)
+
+        async def never() -> None:
+            raise AssertionError("the effect must not run")
+
+        with pytest.raises(InfrastructureError):
+            await instance.execute_once(Job(), never)
+        with pytest.raises(InfrastructureError):
+            await instance.is_complete(Job())

@@ -186,6 +186,7 @@ async def run(args: argparse.Namespace, settings: Settings) -> None:
                     [settings.queue],
                     min_idle_ms=settings.visibility_ms,
                     dead_letters=store,
+                    completions=store,
                     metrics=metrics,
                 )
                 await reaper.run_forever(stop)

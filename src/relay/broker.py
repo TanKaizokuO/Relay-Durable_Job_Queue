@@ -22,7 +22,15 @@ class Broker(Protocol):
 
     async def ack(self, delivery: Delivery) -> None: ...
 
-    async def retry(self, delivery: Delivery, delay_s: float) -> None: ...
+    async def retry(
+        self, delivery: Delivery, delay_s: float, *, refund_attempt: bool = False
+    ) -> None:
+        """Run the job again after ``delay_s``.
+
+        ``refund_attempt`` gives back the attempt taken by dequeue; use it only when
+        the failure was Relay's own, not the handler's.
+        """
+        ...
 
     async def dead(self, delivery: Delivery, error: str) -> None: ...
 
@@ -112,9 +120,13 @@ class MemoryBroker:
             pending.view.status = Status.SUCCEEDED
             pending.view.updated_at = pending.view.completed_at = now
 
-    async def retry(self, delivery: Delivery, delay_s: float) -> None:
+    async def retry(
+        self, delivery: Delivery, delay_s: float, *, refund_attempt: bool = False
+    ) -> None:
         if (pending := self._owned(delivery, remove=True)) is not None:
             now = self.now()
+            if refund_attempt:
+                pending.view.job.attempts -= 1
             pending.view.job.run_at = now + delay_s
             self._schedule(pending.view, now)
 

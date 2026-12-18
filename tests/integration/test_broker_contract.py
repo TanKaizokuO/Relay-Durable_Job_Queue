@@ -285,3 +285,20 @@ async def test_release_refunds_the_attempt_only_when_asked(case: BrokerCase) -> 
     await broker.release(second, refund_attempt=True)
     view = await broker.get(job.id)
     assert view is not None and view.status is Status.RUNNING and view.job.attempts == 2
+
+
+async def test_retry_can_refund_the_attempt_and_waits_for_its_delay(case: BrokerCase) -> None:
+    broker = case.broker
+    job = Job(created_at=case.clock.value, run_at=case.clock.value)
+    await broker.enqueue(job)
+    first = await broker.dequeue("default", "worker")
+    assert first is not None and first.job.attempts == 1
+    await broker.retry(first, 3, refund_attempt=True)
+    scheduled = await broker.get(job.id)
+    assert scheduled is not None and scheduled.status is Status.SCHEDULED
+    assert scheduled.job.attempts == 0 and scheduled.job.run_at == case.clock.value + 3
+    assert await broker.dequeue("default", "worker") is None
+    case.clock.value += 3
+    assert await broker.promote_due() == 1
+    second = await broker.dequeue("default", "worker")
+    assert second is not None and second.job.attempts == 1

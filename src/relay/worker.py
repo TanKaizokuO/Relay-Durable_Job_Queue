@@ -1,10 +1,18 @@
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 
 from relay.broker import Broker
 from relay.jobs import Delivery, Job, Status
 from relay.ports import CompletionStore, DeadLetterStore, MetricsSink
-from relay.resilience import Backoff, guarded, is_transient, log, note_transient
+from relay.resilience import (
+    Backoff,
+    InfrastructureError,
+    guarded,
+    is_transient,
+    log,
+    note_transient,
+)
 from relay.retry import ExponentialBackoff, RetryPolicy
 
 Handler = Callable[[Job], Awaitable[None]]
@@ -24,6 +32,7 @@ class Worker:
         completions: CompletionStore | None = None,
         dead_letters: DeadLetterStore | None = None,
         metrics: MetricsSink | None = None,
+        infra_backoff: Backoff | None = None,
     ) -> None:
         self.broker = broker
         self.consumer = consumer
@@ -36,6 +45,7 @@ class Worker:
         self._completions = completions
         self._dead_letters = dead_letters
         self._metrics = metrics
+        self._infra_backoff = infra_backoff if infra_backoff is not None else Backoff()
 
     @property
     def heartbeat_s(self) -> float:
@@ -79,10 +89,11 @@ class Worker:
         cancellations = task.cancelling() if task is not None else 0
         failure: Exception | None = None
         executed = False
+        run = _Run()
         async with asyncio.TaskGroup() as group:
             heartbeat = group.create_task(self._heartbeat(delivery))
             try:
-                executed = await asyncio.wait_for(self._execute(job), timeout=self._timeout)
+                executed = await asyncio.wait_for(self._execute(job, run), timeout=self._timeout)
             except Exception as exc:
                 failure = exc
             finally:
@@ -93,18 +104,30 @@ class Worker:
             raise asyncio.CancelledError
 
         if failure is not None:
-            await self._fail(delivery, failure)
+            if run.is_outage(failure):
+                await self._defer(delivery, failure)
+            else:
+                await self._fail(delivery, failure)
             return
+        self._infra_backoff.reset()
 
         await self.broker.ack(delivery)
         if executed and self._metrics is not None:
             latency = max(0.0, self.broker.now() - job.created_at)
             self._metrics.job_finished(delivery.queue, Status.SUCCEEDED, latency)
 
-    async def _execute(self, job: Job) -> bool:
+    async def _execute(self, job: Job, run: "_Run") -> bool:
+        async def effect() -> None:
+            run.entered = True
+            try:
+                await self._handler(job)
+            except Exception as exc:
+                run.error = exc
+                raise
+
         if self._completions is not None:
-            return await self._completions.execute_once(job, lambda: self._handler(job))
-        await self._handler(job)
+            return await self._completions.execute_once(job, effect)
+        await effect()
         return True
 
     async def _heartbeat(self, delivery: Delivery) -> None:
@@ -123,6 +146,12 @@ class Worker:
                 warned = True
                 log.warning("lost the lease on job %s while it was running", delivery.job.id)
 
+    async def _defer(self, delivery: Delivery, outage: Exception) -> None:
+        """Put the job back after a delay without charging it an attempt."""
+        delay = self._infra_backoff.next_delay()
+        note_transient(f"job {delivery.job.id}: Relay's own backend failed", outage, delay)
+        await self.broker.retry(delivery, delay, refund_attempt=True)
+
     async def _fail(self, delivery: Delivery, failure: Exception) -> None:
         job = delivery.job
         queue = delivery.queue
@@ -140,3 +169,27 @@ class Worker:
             await self.broker.retry(delivery, policy.delay(job.attempts))
             if self._metrics is not None:
                 self._metrics.job_retried(queue)
+
+
+@dataclass
+class _Run:
+    """What one execution did, so an outage can be told from a failed handler.
+
+    Only an error the handler itself raised counts against the job, however much it
+    looks like an outage (a refused connection to some outside service, say). An
+    error that came out of the completion store without passing through the
+    handler is Relay's own backend failing: a database error, a lost connection,
+    a pool that gave no connection before the handler started.
+    """
+
+    entered: bool = False
+    error: Exception | None = None
+
+    def is_outage(self, failure: Exception) -> bool:
+        if failure is self.error:
+            return False
+        if isinstance(failure, InfrastructureError):
+            return True
+        if isinstance(failure, TimeoutError):
+            return not self.entered
+        return is_transient(failure)
