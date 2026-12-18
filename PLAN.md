@@ -94,7 +94,7 @@ At-least-once vs exactly-once, idempotency, backoff with jitter, percentiles, ho
 - [ ] 90-s GIF (chaos test + Grafana), or a public read-only Grafana snapshot
 - [x] Results table with 3+ measured numbers
 - [x] Failure modes / trade-offs section
-- [ ] GitHub Actions CI (lint, types, tests, chaos test) with a badge
+- [x] GitHub Actions CI (lint, types, tests, chaos test) with a badge
 - [ ] Small labelled commits merged through PRs
 - [ ] Pushed to `TanKaizokuO/Relay-Durable_Job_Queue` with `/push-to-gh`, and pinned
 - [ ] Tracking: add Locust and Prometheus to `~/Code/Tanishq_current_ability.md`; flip Relay to `BUILT` in `resume/Microsoft_SWE-Intern/things_mentioned.md` and fill in the real numbers
