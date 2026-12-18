@@ -128,9 +128,11 @@ class Worker:
         queue = delivery.queue
         if job.attempts >= job.max_attempts:
             error = str(failure) or type(failure).__name__
-            await self.broker.dead(delivery, error)
+            # List it first: if the row cannot be written the job stays leased and the
+            # reaper finishes the job, instead of leaving a dead job missing from /dlq.
             if self._dead_letters is not None:
                 await self._dead_letters.add(job, error)
+            await self.broker.dead(delivery, error)
             if self._metrics is not None:
                 self._metrics.job_dead(queue)
         else:

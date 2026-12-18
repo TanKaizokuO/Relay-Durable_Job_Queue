@@ -36,9 +36,9 @@ class Reaper:
                 job = delivery.job
                 if job.attempts >= job.max_attempts:
                     error = "worker lost while processing final attempt"
-                    await self._broker.dead(delivery, error)
                     if self._dead_letters is not None:
                         await self._dead_letters.add(job, error)
+                    await self._broker.dead(delivery, error)
                     if self._metrics is not None:
                         self._metrics.job_dead(delivery.queue)
                 else:

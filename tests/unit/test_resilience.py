@@ -12,7 +12,7 @@ from redis.exceptions import TimeoutError as RedisTimeoutError
 from relay.broker import MemoryBroker
 from relay.dispatcher import PriorityDispatcher
 from relay.jobs import Delivery, Job, Status
-from relay.memory import InMemoryDeduper, RecordingMetrics
+from relay.memory import InMemoryDeduper, InMemoryStore, RecordingMetrics
 from relay.reaper import Reaper
 from relay.resilience import Backoff, is_transient
 from relay.scheduler import Scheduler
@@ -348,3 +348,41 @@ async def _noop(_: Job) -> None:
 
 async def _drained(remaining: int) -> bool:
     return remaining == 0
+
+
+class FlakyStore(InMemoryStore):
+    def __init__(self, failures: int) -> None:
+        super().__init__()
+        self.failures = failures
+
+    async def add(self, job: Job, error: str) -> None:
+        if self.failures > 0:
+            self.failures -= 1
+            raise psycopg.OperationalError("the database is restarting")
+        await super().add(job, error)
+
+
+async def test_final_failure_is_listed_before_the_job_is_marked_dead() -> None:
+    clock = Clock()
+    broker = MemoryBroker(clock)
+    store = FlakyStore(failures=1)
+    job = Job(created_at=0, run_at=0, max_attempts=1)
+    await broker.enqueue(job)
+
+    async def failing(_: Job) -> None:
+        raise RuntimeError("always fails")
+
+    worker = Worker(broker, failing, consumer="w", dead_letters=store)
+    with pytest.raises(psycopg.OperationalError):
+        await worker.run_one()
+    # The dead-letter row could not be written, so the job must not be dead yet.
+    view = await broker.get(job.id)
+    assert view is not None and view.status is Status.RUNNING
+    assert await store.get(job.id) is None
+
+    clock.now += 60
+    reaper = Reaper(broker, ["default"], min_idle_ms=30_000, dead_letters=store)
+    assert await reaper.run_once() == 1
+    view = await broker.get(job.id)
+    assert view is not None and view.status is Status.DEAD
+    assert await store.get(job.id) is not None
