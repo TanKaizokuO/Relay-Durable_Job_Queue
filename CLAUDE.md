@@ -1,4 +1,4 @@
-# Relay
+# Relay: Durable Job Queue
 
 The build plan (scope, milestones, what to measure, Definition of Done) is in `PLAN.md`. Read it before starting work.
 

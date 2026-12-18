@@ -1,8 +1,8 @@
-# Relay
+# Relay: Durable Job Queue
 
-[![CI](https://github.com/TanKaizokuO/relay/actions/workflows/ci.yaml/badge.svg)](https://github.com/TanKaizokuO/relay/actions/workflows/ci.yaml)
+[![CI](https://github.com/TanKaizokuO/Relay-Durable_Job_Queue/actions/workflows/ci.yaml/badge.svg)](https://github.com/TanKaizokuO/Relay-Durable_Job_Queue/actions/workflows/ci.yaml)
 
-A background-job service that does not lose work. Jobs survive worker crashes, a retried or redelivered job does not repeat its effect, and every stage is measured.
+A durable background-job queue for work that must not be lost or applied twice. Jobs survive worker crashes, a retried or redelivered job does not repeat its effect, and every stage is measured.
 
 Python 3.11 · asyncio · FastAPI · Redis Streams · PostgreSQL · Prometheus · Grafana · Locust · pytest
 
@@ -33,9 +33,11 @@ Redis holds job state (streams, a sorted set for held jobs, one hash per job). P
 
 ## Quick start
 
-Requires Docker and [uv](https://docs.astral.sh/uv/).
+Requires Docker. Running the app without Docker also needs [uv](https://docs.astral.sh/uv/).
 
 ```bash
+git clone https://github.com/TanKaizokuO/Relay-Durable_Job_Queue.git
+cd Relay-Durable_Job_Queue
 docker compose up --build
 ```
 
@@ -131,6 +133,8 @@ bash tests/run-with-services.sh uv run pytest --cov --cov-report=term-missing
 ```bash
 bash tests/run-with-services.sh uv run pytest -m chaos tests/chaos
 ```
+
+CI (`.github/workflows/ci.yaml`) runs the lint, format, strict type-check and coverage-gated test commands above on every push and pull request, with Redis and PostgreSQL as service containers; the chaos test runs in its own job.
 
 ## Benchmark
 
