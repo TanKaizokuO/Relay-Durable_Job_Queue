@@ -11,3 +11,6 @@ scrape_configs:
         type: A
         port: 9100
         refresh_interval: 5s
+  - job_name: relay-reaper
+    static_configs:
+      - targets: ["reaper:9100"]

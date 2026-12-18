@@ -1,6 +1,27 @@
+import math
 import os
 import socket
 from dataclasses import dataclass
+
+
+def _positive_float(name: str, raw: str) -> float:
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be a positive number, got {raw!r}")
+    return value
+
+
+def _positive_int(name: str, raw: str) -> int:
+    try:
+        value = int(raw)
+    except ValueError:
+        value = 0
+    if value <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {raw!r}")
+    return value
 
 
 @dataclass(frozen=True)
@@ -11,6 +32,9 @@ class Settings:
     consumer: str = socket.gethostname()
     visibility_ms: int = 30000
     metrics_port: int = 9100
+    job_timeout_s: float = 30.0
+    rate_limit: float = 200.0
+    rate_burst: int = 400
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -22,4 +46,13 @@ class Settings:
             consumer=os.getenv("RELAY_CONSUMER", defaults.consumer),
             visibility_ms=int(os.getenv("RELAY_VISIBILITY_MS", str(defaults.visibility_ms))),
             metrics_port=int(os.getenv("RELAY_METRICS_PORT", str(defaults.metrics_port))),
+            job_timeout_s=_positive_float(
+                "RELAY_JOB_TIMEOUT_S", os.getenv("RELAY_JOB_TIMEOUT_S", str(defaults.job_timeout_s))
+            ),
+            rate_limit=_positive_float(
+                "RELAY_RATE_LIMIT", os.getenv("RELAY_RATE_LIMIT", str(defaults.rate_limit))
+            ),
+            rate_burst=_positive_int(
+                "RELAY_RATE_BURST", os.getenv("RELAY_RATE_BURST", str(defaults.rate_burst))
+            ),
         )

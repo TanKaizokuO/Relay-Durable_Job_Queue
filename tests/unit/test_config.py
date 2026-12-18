@@ -14,6 +14,9 @@ def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "RELAY_CONSUMER",
         "RELAY_VISIBILITY_MS",
         "RELAY_METRICS_PORT",
+        "RELAY_JOB_TIMEOUT_S",
+        "RELAY_RATE_LIMIT",
+        "RELAY_RATE_BURST",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -37,6 +40,9 @@ def test_environment_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
         "RELAY_CONSUMER": "worker-a",
         "RELAY_VISIBILITY_MS": "1500",
         "RELAY_METRICS_PORT": "9200",
+        "RELAY_JOB_TIMEOUT_S": "7.5",
+        "RELAY_RATE_LIMIT": "12.5",
+        "RELAY_RATE_BURST": "30",
     }
     for name, value in values.items():
         monkeypatch.setenv(name, value)
@@ -47,4 +53,36 @@ def test_environment_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
         consumer="worker-a",
         visibility_ms=1500,
         metrics_port=9200,
+        job_timeout_s=7.5,
+        rate_limit=12.5,
+        rate_burst=30,
     )
+
+
+def test_worker_and_rate_defaults_are_unchanged(clean_env: None) -> None:
+    settings = Settings.from_env()
+    assert (settings.job_timeout_s, settings.rate_limit, settings.rate_burst) == (30.0, 200.0, 400)
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("RELAY_JOB_TIMEOUT_S", "0"),
+        ("RELAY_JOB_TIMEOUT_S", "-1"),
+        ("RELAY_JOB_TIMEOUT_S", "nan"),
+        ("RELAY_JOB_TIMEOUT_S", "inf"),
+        ("RELAY_JOB_TIMEOUT_S", "soon"),
+        ("RELAY_RATE_LIMIT", "0"),
+        ("RELAY_RATE_LIMIT", "-5"),
+        ("RELAY_RATE_LIMIT", "inf"),
+        ("RELAY_RATE_BURST", "0"),
+        ("RELAY_RATE_BURST", "1.5"),
+        ("RELAY_RATE_BURST", "many"),
+    ],
+)
+def test_invalid_worker_and_rate_values(
+    clean_env: None, monkeypatch: pytest.MonkeyPatch, name: str, value: str
+) -> None:
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ValueError, match=name):
+        Settings.from_env()

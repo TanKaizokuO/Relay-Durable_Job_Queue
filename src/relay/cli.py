@@ -1,8 +1,10 @@
 import argparse
 import asyncio
+import math
 import signal
-from collections.abc import Awaitable, Callable, Iterator, Sequence
-from contextlib import contextmanager
+import sys
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -45,6 +47,16 @@ def _handler(value: str) -> Handler:
         raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
+def _positive_float(value: str) -> float:
+    try:
+        number = float(value)
+        if math.isfinite(number) and number > 0:
+            return number
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("must be a positive, finite number")
+
+
 @dataclass(frozen=True)
 class CronSpec:
     name: str
@@ -83,12 +95,37 @@ def build_parser() -> argparse.ArgumentParser:
     api = commands.add_parser("api", help="serve the HTTP API")
     api.add_argument("--host", default="127.0.0.1")
     api.add_argument("--port", type=_positive_int, default=8000)
+    api.add_argument(
+        "--rate",
+        type=_positive_float,
+        default=None,
+        help="tokens per second for each client and queue (RELAY_RATE_LIMIT, default 200)",
+    )
+    api.add_argument(
+        "--burst",
+        type=_positive_int,
+        default=None,
+        help="token bucket capacity (RELAY_RATE_BURST, default 400)",
+    )
     worker = commands.add_parser("worker", help="run a job worker")
     worker.add_argument("--queue", default=None)
     worker.add_argument("--handler", type=_handler, default=get_handler("noop"))
     worker.add_argument("--concurrency", type=_positive_int, default=8)
     worker.add_argument("--metrics-port", type=_positive_int, default=None)
-    commands.add_parser("reaper", help="reclaim stale jobs")
+    worker.add_argument(
+        "--timeout",
+        type=_positive_float,
+        default=None,
+        help="seconds a job may run before it fails (RELAY_JOB_TIMEOUT_S, default 30)",
+    )
+    reaper = commands.add_parser("reaper", help="reclaim stale jobs")
+    reaper.add_argument(
+        "--queue",
+        action="append",
+        default=None,
+        help="reclaim only this queue; repeatable (default: every queue)",
+    )
+    reaper.add_argument("--metrics-port", type=_positive_int, default=None)
     scheduler = commands.add_parser("scheduler", help="promote scheduled jobs and fire cron jobs")
     scheduler.add_argument(
         "--cron",
@@ -118,6 +155,17 @@ async def _serve(server: uvicorn.Server, stop: asyncio.Event) -> None:
     finally:
         shutdown.cancel()
         await asyncio.gather(shutdown, return_exceptions=True)
+
+
+@asynccontextmanager
+async def _metrics_server(port: int, registry: CollectorRegistry) -> AsyncIterator[None]:
+    http_server, thread = start_http_server(port, registry=registry)
+    try:
+        yield
+    finally:
+        await asyncio.to_thread(http_server.shutdown)
+        http_server.server_close()
+        await asyncio.to_thread(thread.join)
 
 
 async def until_ready(
@@ -154,6 +202,8 @@ async def run(args: argparse.Namespace, settings: Settings) -> None:
                     broker,
                     deduper=deduper,
                     limiter=TokenBucketLimiter(redis),
+                    rate=args.rate if args.rate is not None else settings.rate_limit,
+                    burst=args.burst if args.burst is not None else settings.rate_burst,
                     dead_letters=store,
                     metrics=metrics,
                 )
@@ -167,29 +217,24 @@ async def run(args: argparse.Namespace, settings: Settings) -> None:
                     args.handler,
                     consumer=settings.consumer,
                     queue=args.queue or settings.queue,
+                    timeout=args.timeout if args.timeout is not None else settings.job_timeout_s,
                     completions=store,
                     dead_letters=store,
                     metrics=metrics,
                 )
-                http_server, thread = start_http_server(
-                    args.metrics_port or settings.metrics_port, registry=registry
-                )
-                try:
+                async with _metrics_server(args.metrics_port or settings.metrics_port, registry):
                     await PriorityDispatcher(worker, concurrency=args.concurrency).run(stop)
-                finally:
-                    await asyncio.to_thread(http_server.shutdown)
-                    http_server.server_close()
-                    await asyncio.to_thread(thread.join)
             elif args.command == "reaper":
                 reaper = Reaper(
                     broker,
-                    [settings.queue],
+                    args.queue,
                     min_idle_ms=settings.visibility_ms,
                     dead_letters=store,
                     completions=store,
                     metrics=metrics,
                 )
-                await reaper.run_forever(stop)
+                async with _metrics_server(args.metrics_port or settings.metrics_port, registry):
+                    await reaper.run_forever(stop)
             else:
                 scheduler = Scheduler(broker, deduper=deduper)
                 for spec in args.cron or []:
@@ -204,4 +249,8 @@ async def run(args: argparse.Namespace, settings: Settings) -> None:
 
 def main(argv: Sequence[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
-    asyncio.run(run(args, Settings.from_env()))
+    try:
+        settings = Settings.from_env()
+    except ValueError as exc:
+        sys.exit(f"relay: {exc}")
+    asyncio.run(run(args, settings))
