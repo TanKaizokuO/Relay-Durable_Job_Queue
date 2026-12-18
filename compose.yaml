@@ -57,6 +57,8 @@ services:
     command: python -m relay reaper
     environment: *relay_environment
     depends_on: *relay_dependencies
+    expose:
+      - "9100"
   scheduler:
     restart: unless-stopped
     image: relay:local
@@ -66,14 +68,14 @@ services:
     depends_on: *relay_dependencies
   prometheus:
     restart: unless-stopped
-    image: prom/prometheus
+    image: prom/prometheus:v3.17.0
     ports:
       - "9090:9090"
     volumes:
       - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
   grafana:
     restart: unless-stopped
-    image: grafana/grafana
+    image: grafana/grafana:13.4.0
     environment:
       GF_AUTH_ANONYMOUS_ENABLED: "true"
       GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
