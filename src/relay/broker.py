@@ -56,6 +56,10 @@ class Broker(Protocol):
 
     async def depth(self, queue: str) -> int: ...
 
+    async def queues(self) -> list[str]:
+        """Every queue that has ever accepted a job, sorted by name."""
+        ...
+
 
 @dataclass(slots=True)
 class _Pending:
@@ -82,6 +86,7 @@ class MemoryBroker:
             lambda: defaultdict(dict)
         )
         self._scheduled: list[tuple[float, int, JobView]] = []
+        self._known_queues: set[str] = set()
         self._sequence = count()
         self._waiters: defaultdict[str, set[asyncio.Future[None]]] = defaultdict(set)
 
@@ -91,6 +96,7 @@ class MemoryBroker:
     async def enqueue(self, job: Job) -> None:
         if job.id in self._jobs:
             return
+        self._known_queues.add(job.queue)
         now = self.now()
         status = Status.QUEUED if job.run_at <= now else Status.SCHEDULED
         view = JobView(job=job.model_copy(deep=True), status=status, updated_at=now)
@@ -190,6 +196,9 @@ class MemoryBroker:
     async def depth(self, queue: str) -> int:
         ready = self._ready.get(queue)
         return 0 if ready is None else sum(len(jobs) for jobs in ready.values())
+
+    async def queues(self) -> list[str]:
+        return sorted(self._known_queues)
 
     def _make_ready(self, view: JobView, now: float) -> None:
         view.status = Status.QUEUED

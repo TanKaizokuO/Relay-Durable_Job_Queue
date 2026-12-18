@@ -302,3 +302,12 @@ async def test_retry_can_refund_the_attempt_and_waits_for_its_delay(case: Broker
     assert await broker.promote_due() == 1
     second = await broker.dequeue("default", "worker")
     assert second is not None and second.job.attempts == 1
+
+
+async def test_queues_lists_every_queue_that_accepted_a_job(case: BrokerCase) -> None:
+    broker = case.broker
+    assert await broker.queues() == []
+    await broker.enqueue(Job(queue="emails"))
+    await broker.enqueue(Job(queue="billing", run_at=case.clock.value + 60))
+    await broker.enqueue(Job(queue="emails"))
+    assert await broker.queues() == ["billing", "emails"]

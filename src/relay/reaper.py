@@ -10,7 +10,7 @@ class Reaper:
     def __init__(
         self,
         broker: Broker,
-        queues: Sequence[str],
+        queues: Sequence[str] | None = None,
         *,
         consumer: str = "reaper",
         min_idle_ms: int = 30000,
@@ -20,6 +20,7 @@ class Reaper:
         backoff: Backoff | None = None,
     ) -> None:
         self._broker = broker
+        # None means every queue the broker knows, looked up on each pass.
         self._queues = queues
         self._consumer = consumer
         self._min_idle_ms = min_idle_ms
@@ -30,7 +31,8 @@ class Reaper:
 
     async def run_once(self) -> int:
         handled = 0
-        for queue in self._queues:
+        queues = await self._broker.queues() if self._queues is None else self._queues
+        for queue in queues:
             deliveries = await self._broker.reclaim_stale(
                 queue, self._consumer, min_idle_ms=self._min_idle_ms
             )

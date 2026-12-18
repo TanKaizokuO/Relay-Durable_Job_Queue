@@ -30,8 +30,10 @@ end
 _ENQUEUE = (
     _SCHEDULE
     + """
-local key, stream, held, index, sequence = unpack(KEYS)
+local key, stream, held, index, sequence, registry = unpack(KEYS)
 local id, queue, priority, json, attempts, run_at, now, status = unpack(ARGV)
+-- Register the queue even for a repeated id, so the reaper can always find it.
+redis.call('SADD', registry, queue)
 if redis.call('EXISTS', key) == 1 then return end
 if status == 'queued' then
     redis.call('XADD', stream, '*', 'id', id)
@@ -244,6 +246,7 @@ class RedisStreamsBroker:
         self._job_prefix = f"{prefix}:job:"
         self._schedule_index = f"{prefix}:scheduled-queues"
         self._schedule_sequence = f"{prefix}:schedule-sequence"
+        self._queue_registry = f"{prefix}:queues"
         self._enqueue = redis.register_script(_ENQUEUE)
         self._dequeue = redis.register_script(_DEQUEUE)
         self._reclaim = redis.register_script(_RECLAIM)
@@ -274,7 +277,7 @@ class RedisStreamsBroker:
         now = self.now()
         status = Status.QUEUED if job.run_at <= now else Status.SCHEDULED
         await self._enqueue(
-            keys=self._job_keys(job.id, job.queue, job.priority),
+            keys=[*self._job_keys(job.id, job.queue, job.priority), self._queue_registry],
             args=[
                 str(job.id),
                 job.queue,
@@ -432,3 +435,7 @@ class RedisStreamsBroker:
 
     async def depth(self, queue: str) -> int:
         return cast(int, await self._depth(keys=self._streams(queue), args=[self._group]))
+
+    async def queues(self) -> list[str]:
+        members = await cast(Awaitable[set[_Text]], self._redis.smembers(self._queue_registry))
+        return sorted(_text(member) for member in members)
