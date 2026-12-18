@@ -36,6 +36,10 @@ class Worker:
         self._dead_letters = dead_letters
         self._metrics = metrics
 
+    @property
+    def heartbeat_s(self) -> float:
+        return self._heartbeat_s
+
     async def run_one(self) -> bool:
         return await self._run_one(block_ms=0)
 

@@ -250,3 +250,38 @@ async def test_blocked_dequeue_wakes_when_a_job_arrives(case: BrokerCase) -> Non
             await asyncio.gather(waiter, return_exceptions=True)
     assert delivery is not None and delivery.job.id == job.id
     assert await broker.dequeue("default", "waiting", block_ms=5) is None
+
+
+async def test_heartbeat_returns_false_once_the_lease_is_gone(case: BrokerCase) -> None:
+    broker = case.broker
+    await broker.enqueue(Job(created_at=100))
+    original = await broker.dequeue("default", "worker")
+    assert original is not None
+    assert await broker.heartbeat(original) is True
+    await case.age_pending(original)
+    reclaimed = await broker.reclaim_stale("default", "reaper", min_idle_ms=_VISIBILITY_MS)
+    assert len(reclaimed) == 1
+    assert await broker.heartbeat(original) is False
+    assert await broker.heartbeat(reclaimed[0]) is True
+    await broker.release(reclaimed[0])
+    assert await broker.heartbeat(reclaimed[0]) is False
+
+
+async def test_release_refunds_the_attempt_only_when_asked(case: BrokerCase) -> None:
+    broker = case.broker
+    job = Job(created_at=100)
+    await broker.enqueue(job)
+    first = await broker.dequeue("default", "worker")
+    assert first is not None and first.job.attempts == 1
+    await broker.release(first, refund_attempt=True)
+    view = await broker.get(job.id)
+    assert view is not None and view.status is Status.QUEUED and view.job.attempts == 0
+    second = await broker.dequeue("default", "worker")
+    assert second is not None and second.job.attempts == 1
+    await broker.release(second)
+    third = await broker.dequeue("default", "worker")
+    assert third is not None and third.job.attempts == 2
+    # A refund from a stale owner is ignored along with the rest of its release.
+    await broker.release(second, refund_attempt=True)
+    view = await broker.get(job.id)
+    assert view is not None and view.status is Status.RUNNING and view.job.attempts == 2

@@ -1,11 +1,13 @@
 import asyncio
-from heapq import heappop, heappush
+from heapq import heapify, heappop, heappush
 from itertools import count
 
 from relay.jobs import Delivery, Priority
 from relay.worker import Worker
 
 _RANK = {Priority.HIGH: 0, Priority.NORMAL: 1, Priority.LOW: 2}
+
+_Held = tuple[int, float, int, Delivery]
 
 
 class PriorityDispatcher:
@@ -18,8 +20,15 @@ class PriorityDispatcher:
         self.concurrency = concurrency
         self.prefetch = prefetch
 
+    async def _heartbeat_held(self, heap: list[_Held]) -> None:
+        """Refresh every held lease and drop the ones another consumer has taken."""
+        lost = [entry for entry in heap if not await self.worker.broker.heartbeat(entry[3])]
+        if lost:
+            heap[:] = [entry for entry in heap if entry not in lost]
+            heapify(heap)
+
     async def run(self, stop: asyncio.Event) -> None:
-        heap: list[tuple[int, float, int, Delivery]] = []
+        heap: list[_Held] = []
         sequence = count()
         running: set[asyncio.Task[None]] = set()
 
@@ -27,6 +36,8 @@ class PriorityDispatcher:
             await stop.wait()
 
         stopped = asyncio.create_task(wait_for_stop())
+        loop = asyncio.get_running_loop()
+        last_beat = loop.time()
         try:
             while not stop.is_set():
                 # Nonblocking reads let the heap order a complete prefetch batch.
@@ -46,9 +57,16 @@ class PriorityDispatcher:
                         ),
                     )
 
+                # Held deliveries are leased too: keep them alive while they wait.
+                if heap and loop.time() - last_beat >= self.worker.heartbeat_s:
+                    await self._heartbeat_held(heap)
+                    last_beat = loop.time()
+
                 while heap and len(running) < self.concurrency and not stop.is_set():
                     _, _, _, delivery = heappop(heap)
-                    running.add(asyncio.create_task(self.worker.process(delivery)))
+                    # A lost lease means another consumer owns this job now.
+                    if await self.worker.broker.heartbeat(delivery):
+                        running.add(asyncio.create_task(self.worker.process(delivery)))
 
                 if stop.is_set():
                     break
@@ -65,7 +83,8 @@ class PriorityDispatcher:
             await asyncio.gather(stopped, return_exceptions=True)
             try:
                 for _, _, _, delivery in heap:
-                    await self.worker.broker.release(delivery)
+                    # Never started: give the attempt back along with the job.
+                    await self.worker.broker.release(delivery, refund_attempt=True)
             finally:
                 if running:
                     await asyncio.gather(*running)

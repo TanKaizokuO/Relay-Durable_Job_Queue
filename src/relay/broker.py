@@ -26,7 +26,9 @@ class Broker(Protocol):
 
     async def dead(self, delivery: Delivery, error: str) -> None: ...
 
-    async def heartbeat(self, delivery: Delivery) -> None: ...
+    async def heartbeat(self, delivery: Delivery) -> bool:
+        """Refresh the lease; return False when the delivery no longer holds it."""
+        ...
 
     async def promote_due(self) -> int: ...
 
@@ -34,7 +36,13 @@ class Broker(Protocol):
         self, queue: str, consumer: str, *, min_idle_ms: int, count: int = 100
     ) -> list[Delivery]: ...
 
-    async def release(self, delivery: Delivery) -> None: ...
+    async def release(self, delivery: Delivery, *, refund_attempt: bool = False) -> None:
+        """Return the delivery to the ready queue.
+
+        ``refund_attempt`` gives back the attempt taken by dequeue; use it only
+        when the handler never started.
+        """
+        ...
 
     async def get(self, job_id: UUID) -> JobView | None: ...
 
@@ -117,9 +125,11 @@ class MemoryBroker:
             pending.view.error = error
             pending.view.updated_at = pending.view.completed_at = now
 
-    async def heartbeat(self, delivery: Delivery) -> None:
-        if (pending := self._owned(delivery)) is not None:
-            pending.active_at = self.now()
+    async def heartbeat(self, delivery: Delivery) -> bool:
+        if (pending := self._owned(delivery)) is None:
+            return False
+        pending.active_at = self.now()
+        return True
 
     async def promote_due(self) -> int:
         now = self.now()
@@ -153,9 +163,11 @@ class MemoryBroker:
                     return claimed
         return claimed
 
-    async def release(self, delivery: Delivery) -> None:
+    async def release(self, delivery: Delivery, *, refund_attempt: bool = False) -> None:
         if (pending := self._owned(delivery, remove=True)) is not None:
             now = self.now()
+            if refund_attempt:
+                pending.view.job.attempts -= 1
             pending.view.job.run_at = now
             self._make_ready(pending.view, now)
 
