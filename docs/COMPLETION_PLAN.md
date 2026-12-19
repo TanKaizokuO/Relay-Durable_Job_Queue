@@ -32,7 +32,7 @@ On `main` all lint, format, type and test checks passed (79 tests, 94% coverage)
 | R15 | CI did not build the image or wheel; images were unpinned | done | `715af85` |
 | R16 | The benchmark was run once on host processes, not under compose, and the breaking point was not reached | not done: the existing caveat in `bench/RESULTS.md` stays | none |
 | R17 | `CLAUDE.md` and `docs/agents/domain.md` pointed at `CONTEXT.md` and `docs/adr/`, which do not exist | done | `02f9235` |
-| R18 | No tag or release | pending the release, which has not been prepared or published | none |
+| R18 | No tag or release | done: [v0.1.0](https://github.com/TanKaizokuO/Relay-Durable_Job_Queue/releases/tag/v0.1.0) is tagged and released | none |
 
 ## Verification
 
