@@ -304,3 +304,7 @@ The Locust scenario, commands and the Prometheus queries used to read throughput
 - **Priorities are strict**, so sustained high-priority load can starve `low`.
 - **Handlers are Python coroutines in the worker process**, so CPU-bound work is limited by the GIL.
 - **Benchmark numbers are one run on one machine**, with host processes rather than Compose, and were not rerun after the latest changes (see [Benchmark](#benchmark)).
+
+## License
+
+[MIT](LICENSE).
