@@ -69,4 +69,22 @@ tests/run-with-services.sh uv run --group bench python bench/run_local.py \
   --workers 4 --concurrency 16 --users 50 --rate 5 --duration 30
 ```
 
+### Slow-handler mode
+
+`noop` returns at once, so it cannot show how many jobs a worker runs at the same time. With `--handler delay:50-200` every job awaits a random 50 to 200 ms while it holds its PostgreSQL connection, as a handler waiting on I/O would. `--pool-size` sets the connections per worker: `4` is what v0.1.0 used, and leaving it out gives the current `--concurrency + 2`. Run both on an otherwise idle machine:
+
+```bash
+# before: the v0.1.0 pool of 4 connections per worker
+tests/run-with-services.sh uv run --group bench python bench/run_local.py \
+  --workers 4 --concurrency 16 --users 50 --rate 5 --duration 25 \
+  --handler delay:50-200 --pool-size 4 --out bench/out/slow-pool4
+
+# after: pool sized from --concurrency
+tests/run-with-services.sh uv run --group bench python bench/run_local.py \
+  --workers 4 --concurrency 16 --users 50 --rate 5 --duration 25 \
+  --handler delay:50-200 --out bench/out/slow-auto
+```
+
+The offered load is meant to be more than 4 connections per worker can finish and less than 16 can. Each run takes about a minute or less, including the drain.
+
 Everything shares one machine, so the load generator competes with the system under test for CPU. `RESULTS.md` records the levels that were run this way.

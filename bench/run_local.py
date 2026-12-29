@@ -7,6 +7,10 @@ deployment. Run:
     tests/run-with-services.sh uv run --group bench python bench/run_local.py \
         --workers 4 --concurrency 16 --users 50 --rate 5 --duration 45
 
+The default ``noop`` handler measures Relay's own overhead. For the slow-handler mode, where
+each job awaits a random 50 to 200 ms, add ``--handler delay:50-200``; ``--pool-size``
+sets each worker's PostgreSQL connections (v0.1.0 had a fixed 4).
+
 Prints one JSON object with the load that was offered, what completed, and latency
 quantiles taken from the workers' ``relay_job_latency_seconds`` histograms.
 """
@@ -136,6 +140,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0] if __doc__ else None)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--concurrency", type=int, default=16)
+    parser.add_argument("--handler", default="noop", help="worker handler, e.g. delay:50-200")
+    parser.add_argument(
+        "--pool-size", type=int, default=None, help="connections per worker (default: automatic)"
+    )
     parser.add_argument("--users", type=int, default=50)
     parser.add_argument("--rate", type=float, default=5.0, help="enqueues/s per user")
     parser.add_argument("--duration", type=int, default=45, help="load seconds")
@@ -143,6 +151,7 @@ def main() -> None:
     args = parser.parse_args()
 
     worker_ports = [WORKER_METRICS_BASE + i for i in range(args.workers)]
+    pool_option = [] if args.pool_size is None else ["--pool-size", str(args.pool_size)]
     with started(sys.executable, "-m", "relay", "api", "--port", str(API_PORT)):
         wait_for_api()
         workers = [
@@ -155,6 +164,9 @@ def main() -> None:
                 str(args.concurrency),
                 "--metrics-port",
                 str(port),
+                "--handler",
+                args.handler,
+                *pool_option,
             )  # fmt: skip
             for port in worker_ports
         ]
@@ -178,6 +190,7 @@ def main() -> None:
                 "environment": environment(),
                 "config": {
                     "workers": args.workers, "concurrency": args.concurrency,
+                    "handler": args.handler, "pool_size": args.pool_size or "automatic",
                     "users": args.users, "rate_per_user": args.rate,
                     "load_seconds": round(load_seconds, 1),
                 },
