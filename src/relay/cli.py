@@ -29,6 +29,21 @@ from relay.scheduler import Scheduler
 from relay.store import PostgresStore
 from relay.worker import Handler, Worker
 
+# Connections a worker holds beyond one for each job it runs at once.
+POOL_MARGIN = 2
+
+
+def pool_size(args: argparse.Namespace, settings: Settings) -> int | None:
+    """PostgreSQL connections for this process; None keeps the psycopg default.
+
+    A job keeps its connection for as long as its handler runs, so a worker with fewer
+    connections than ``--concurrency`` runs only that many jobs at once.
+    """
+    if args.command != "worker":
+        return settings.pool_size
+    explicit: int | None = args.pool_size if args.pool_size is not None else settings.pool_size
+    return explicit if explicit is not None else args.concurrency + POOL_MARGIN
+
 
 def _positive_int(value: str) -> int:
     try:
@@ -113,6 +128,12 @@ def build_parser() -> argparse.ArgumentParser:
     worker.add_argument("--concurrency", type=_positive_int, default=8)
     worker.add_argument("--metrics-port", type=_positive_int, default=None)
     worker.add_argument(
+        "--pool-size",
+        type=_positive_int,
+        default=None,
+        help=f"PostgreSQL connections (RELAY_POOL_SIZE, default --concurrency + {POOL_MARGIN})",
+    )
+    worker.add_argument(
         "--timeout",
         type=_positive_float,
         default=None,
@@ -186,9 +207,14 @@ async def run(args: argparse.Namespace, settings: Settings) -> None:
         loop.add_signal_handler(sig, stop.set)
 
     redis = Redis.from_url(settings.redis_url)
+    size = pool_size(args, settings)
     try:
         async with AsyncConnectionPool(
-            settings.postgres_dsn, open=False, check=AsyncConnectionPool.check_connection
+            settings.postgres_dsn,
+            open=False,
+            check=AsyncConnectionPool.check_connection,
+            min_size=4 if size is None else size,  # 4 is psycopg's default
+            max_size=size,
         ) as pool:
             store = PostgresStore(pool)
             if not await until_ready("schema", stop, store.create_schema):

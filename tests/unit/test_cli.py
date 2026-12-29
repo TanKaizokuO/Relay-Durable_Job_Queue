@@ -3,7 +3,8 @@ import asyncio
 import psycopg
 import pytest
 
-from relay.cli import CronSpec, _cron_job, build_parser, until_ready
+from relay.cli import CronSpec, _cron_job, build_parser, pool_size, until_ready
+from relay.config import Settings
 from relay.handlers import effect_handler, get_handler, noop_handler
 from relay.jobs import Job
 
@@ -52,7 +53,16 @@ def test_handler_specs() -> None:
     assert get_handler("effect") is effect_handler
     assert callable(get_handler("delay:10"))
     assert callable(get_handler("effect:10"))
-    for spec in ("unknown", "delay:", "delay:-1", "delay:nan", "effect:", "effect:-1"):
+    for spec in (
+        "unknown",
+        "delay:",
+        "delay:-1",
+        "delay:nan",
+        "effect:",
+        "effect:-1",
+        "delay:50-",
+        "delay:200-50",
+    ):
         with pytest.raises(ValueError, match="invalid handler"):
             get_handler(spec)
 
@@ -169,3 +179,32 @@ async def test_slow_effect_handler_fails_poison_jobs_before_waiting() -> None:
     handler = get_handler("effect:60000")
     with pytest.raises(RuntimeError, match="poison"):
         await handler(Job(payload={"poison": True}))
+
+
+@pytest.mark.parametrize(
+    ("argv", "configured", "expected"),
+    [
+        (["worker"], None, 10),
+        (["worker", "--concurrency", "16"], None, 18),
+        (["worker", "--concurrency", "16"], 7, 7),
+        (["worker", "--concurrency", "16", "--pool-size", "4"], 7, 4),
+        (["api"], None, None),
+        (["reaper"], 7, 7),
+    ],
+)
+def test_pool_size(argv: list[str], configured: int | None, expected: int | None) -> None:
+    assert pool_size(build_parser().parse_args(argv), Settings(pool_size=configured)) == expected
+
+
+async def test_delay_range_handler(monkeypatch: pytest.MonkeyPatch) -> None:
+    slept: list[float] = []
+
+    async def record(seconds: float) -> None:
+        slept.append(seconds)
+
+    monkeypatch.setattr(asyncio, "sleep", record)
+    handler = get_handler("delay:50-200")
+    for _ in range(20):
+        await handler(Job())
+    assert all(0.05 <= seconds <= 0.2 for seconds in slept)
+    assert len(set(slept)) > 1
