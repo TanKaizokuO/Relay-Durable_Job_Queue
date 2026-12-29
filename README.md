@@ -129,6 +129,7 @@ A worker runs one handler for every job it takes (`--handler`). Relay ships thes
 |---|---|
 | `noop` | Does nothing; the job succeeds. |
 | `delay:<ms>` | Sleeps for `<ms>` milliseconds, then succeeds. |
+| `delay:<min>-<max>` | Sleeps for a random time between `<min>` and `<max>` milliseconds, then succeeds. |
 | `effect` | Inserts a row in an `effects` table inside the completion transaction. Used to show and test effectively-once execution. |
 | `effect:<ms>` | Sleeps for `<ms>` milliseconds, then does what `effect` does. A job whose payload contains `"poison": true` fails instead. |
 
@@ -159,6 +160,7 @@ Settings come from environment variables; a few have a command-line flag that ov
 | `RELAY_JOB_TIMEOUT_S` | `30` | worker | Seconds a job may run before it counts as failed. |
 | `RELAY_RATE_LIMIT` | `200` | api | Token-bucket refill rate, jobs per second for each client and queue. |
 | `RELAY_RATE_BURST` | `400` | api | Token-bucket capacity. |
+| `RELAY_POOL_SIZE` | see [PostgreSQL connections](#postgresql-connections) | all | PostgreSQL connections held by each process. |
 
 ### Command-line flags
 
@@ -171,13 +173,24 @@ Run as `python -m relay <command>` (or `uv run python -m relay <command>`).
 | `api` | `--rate` | `RELAY_RATE_LIMIT` (200) | Tokens per second for each client and queue. |
 | `api` | `--burst` | `RELAY_RATE_BURST` (400) | Token bucket capacity. |
 | `worker` | `--queue` | `RELAY_QUEUE` (`default`) | Queue to read. |
-| `worker` | `--handler` | `noop` | `noop`, `delay:<ms>`, `effect` or `effect:<ms>`. |
+| `worker` | `--handler` | `noop` | `noop`, `delay:<ms>`, `delay:<min>-<max>`, `effect` or `effect:<ms>`. |
 | `worker` | `--concurrency` | `8` | Jobs run at once in this process. The Compose file uses 16. |
 | `worker` | `--metrics-port` | `RELAY_METRICS_PORT` (9100) | Metrics port. |
+| `worker` | `--pool-size` | `RELAY_POOL_SIZE`, else `--concurrency` + 2 | PostgreSQL connections. |
 | `worker` | `--timeout` | `RELAY_JOB_TIMEOUT_S` (30) | Seconds a job may run before it fails. |
 | `reaper` | `--queue` | every queue | Reclaim only this queue. Repeat the flag for several queues. |
 | `reaper` | `--metrics-port` | `RELAY_METRICS_PORT` (9100) | Metrics port. |
 | `scheduler` | `--cron NAME EXPR JOB_TYPE` | none | Enqueue a job with payload `{"type": JOB_TYPE}` on each `EXPR` slot. Repeatable. |
+
+### PostgreSQL connections
+
+A worker holds one connection for each running job, from before the handler starts until its completion is committed. Its pool therefore has to be as large as `--concurrency`; the default adds 2. A smaller pool caps how many jobs run at once. The other processes keep psycopg's default of 4.
+
+PostgreSQL accepts at most `max_connections` connections (100 by default, a few of them reserved for superusers). Keep the sum over all processes below it: **workers x pool size**, plus the API, reaper and scheduler pools, plus anything else using the server. The Compose file's 4 workers at `--concurrency 16` take 4 x 18 = 72, and the other three processes 12. Before adding workers or raising concurrency, lower the other figure, raise `max_connections` or put a connection pooler in front. Each pool is opened at full size and kept there, so going over the limit shows up as connection errors in the logs.
+
+### Database schema
+
+Every process upgrades the schema when it starts. The migrations are the `MIGRATIONS` list in [`src/relay/store.py`](src/relay/store.py); applied versions are recorded in the `relay_migrations` table, and an advisory lock stops two processes from migrating at once. A database created by v0.1.0 is adopted as it is, without touching its rows. There are no downgrades. The demo `effects` table belongs to the `effect` handler and is not part of the migrations.
 
 ## Architecture
 
