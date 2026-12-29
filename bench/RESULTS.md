@@ -1,6 +1,6 @@
 # Benchmark results
 
-**Status: measured once, on one machine, with host processes** (see [Methodology](#methodology)). The Docker Compose procedure in [`README.md`](README.md) has not been run, so there are no Prometheus/Grafana-derived numbers yet. Treat everything below as a single-machine data point, not a deployment capacity claim.
+**Status: measured on one machine, with host processes; the `noop` table once per level, the slow-handler comparison twice per setting** (see [Methodology](#methodology)). The Docker Compose procedure in [`README.md`](README.md) has not been run, so there are no Prometheus/Grafana-derived numbers yet. Treat everything below as a single-machine data point, not a deployment capacity claim.
 
 ## Methodology
 
@@ -40,6 +40,26 @@ What the table supports:
 - Up to 1,000 offered enqueues/s the stack kept up; at 1,500 offered, the achieved rate was 1,370.6/s, so something upstream of the workers (the single API process or the Locust process, both CPU-bound on the same host) became the limit. That component was not isolated, and no level reached p95 enqueue → complete above 1 s or any request error, so **the breaking point was not reached**.
 - The worker side was not the limiting factor in these runs: drain time after load was at most 0.3 s.
 
+**These runs had only 4 PostgreSQL connections per worker, not 16.** Up to v0.1.0 the pool was stuck at psycopg's default, so each worker ran at most 4 jobs at once whatever `--concurrency` said. The `noop` handler returns at once, which hid it. The next section measures the effect.
+
+## Slow handler: before and after the pool fix
+
+Each job awaits a random 50 to 200 ms. Command, with and without `--pool-size 4`:
+
+`tests/run-with-services.sh uv run --group bench python bench/run_local.py --workers 4 --concurrency 16 --users 50 --rate 5 --duration 25 --handler delay:50-200`
+
+| Connections per worker | Run | Offered jobs/s | Completed jobs/s during load | Drain time after load | Enqueue → complete p50 / p95 / p99 (s) | Failed requests |
+|---|---:|---:|---:|---:|---|---:|
+| 4 (the old limit) | 1 | 250 | 118.3 | 26.2 s | 12.10 / 28.21 / 29.64 | 0 |
+| 4 (the old limit) | 2 | 250 | 118.9 | 27.5 s | 12.34 / 28.23 / 29.65 | 0 |
+| 18 (`--concurrency` + 2) | 1 | 250 | 246.0 | 0.3 s | 0.216 / 0.491 / 0.866 | 0 |
+| 18 (`--concurrency` + 2) | 2 | 250 | 246.4 | 0.3 s | 0.211 / 0.490 / 0.868 | 0 |
+
+- With 4 connections the workers could not keep up. Four workers running 4 jobs of 125 ms on average can finish at most 128 jobs/s, close to the 118 measured.
+- With 18 the workers kept up with the load, so 246 jobs/s is what was offered, **not a maximum**.
+- Both settings ran the same code (commit `2051784`, 29 December 2026), so the pool size is the only difference. "Before" is not a run of the v0.1.0 release itself.
+- Same laptop as above. The API, workers and load generator were together held to 4 of its 16 logical cores; Redis and PostgreSQL were not. Do not compare these rows with the `noop` table.
+
 ## Chaos test
 
 Measured by `tests/run-with-services.sh uv run pytest -m chaos -s` (real worker and reaper subprocesses killed with SIGKILL while jobs are in flight; counts read from Postgres):
@@ -49,7 +69,7 @@ Measured by `tests/run-with-services.sh uv run pytest -m chaos -s` (real worker 
 | `test_chaos` (seed 20261006) | 2,000 | 8 | 1 | 145 | 0 | 0 | 11.9 s |
 | quick variant (seed 20261006) | 200 | 2 | 0 | 20 | 0 | 0 | 5.5 s |
 
-One run of each; "redeliveries" is the test's own count of deliveries still owned by a killed consumer at the moment of the kill.
+One run of each, before v0.1.0. CI repeats both on every push; for example, [the run of 26 December 2026](https://github.com/TanKaizokuO/Relay-Durable_Job_Queue/actions/runs/52004050262) also lost 0 of 2,000 jobs. "Redeliveries" is the test's own count of deliveries still owned by a killed consumer at the moment of the kill.
 
 ## Test coverage
 

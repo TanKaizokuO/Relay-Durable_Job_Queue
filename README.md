@@ -294,14 +294,25 @@ CI (`.github/workflows/ci.yaml`) runs lint, format, strict type-check and the co
 
 ## Benchmark
 
-The Locust scenario, commands and the Prometheus queries used to read throughput and latency are in [`bench/README.md`](bench/README.md); the full tables, methodology and hardware are in [`bench/RESULTS.md`](bench/RESULTS.md). One run per level on a 16-thread laptop CPU, with the load generator, API, four workers, Redis and PostgreSQL all on the same machine. The benchmark ran the services as host processes, not under Docker Compose, and has not been rerun on the current code. Treat it as a single data point, not a capacity claim.
+The Locust scenario, commands and the Prometheus queries used to read throughput and latency are in [`bench/README.md`](bench/README.md); the full tables, methodology and hardware are in [`bench/RESULTS.md`](bench/RESULTS.md). Measured on a 16-thread laptop CPU, with the load generator, API, four workers, Redis and PostgreSQL all on the same machine. The benchmark ran the services as host processes, not under Docker Compose. Treat the numbers as one machine's data, not a capacity claim.
+
+**Slow jobs, before and after the pool fix.** Four workers at `--concurrency 16`, jobs of 50 to 200 ms, 250 jobs/s offered, two runs each:
+
+| PostgreSQL connections per worker | Completed jobs/s | p95 enqueue to complete |
+|---|---:|---:|
+| 4 (the limit up to v0.1.0) | 118 to 119 | 28.2 s |
+| 18 (the new default) | 246 | 0.49 s |
+
+The new default kept up with the load, so 246 is not its maximum.
+
+**Jobs that do nothing (`noop`).** One run per level, made before v0.1.0 with 4 connections per worker, and not repeated since:
 
 | Metric | Value |
 |---|---|
 | Throughput | 1,360 completed jobs/s while 1,371 enqueues/s were achieved (1,500 offered); 0 failed requests; drained within 0.3 s |
 | p95 enqueue to complete | 0.24 s at 1,500 offered enqueues/s (interpolated from histogram buckets) |
 | Breaking point | Not reached: no level exceeded 1 s p95 or produced errors; at 1,500 offered the load generator or API process became the limit, not the workers |
-| Jobs lost when workers are killed mid-run | 0 of 2,000 (8 worker SIGKILLs and 1 reaper SIGKILL, one run) |
+| Jobs lost when workers are killed mid-run | 0 of 2,000 (8 worker SIGKILLs and 1 reaper SIGKILL; repeated in CI on every push) |
 | Duplicate effects under chaos | 0 |
 | Test coverage | 94% line coverage, 79 tests at the time of the benchmark (Redis and PostgreSQL required; chaos excluded) |
 
@@ -316,7 +327,7 @@ The Locust scenario, commands and the Prometheus queries used to read throughput
 - **Effects outside PostgreSQL can repeat.** The completion transaction covers only writes made through `current_tx()`. A handler that calls an external service can run its effect twice.
 - **Priorities are strict**, so sustained high-priority load can starve `low`.
 - **Handlers are Python coroutines in the worker process**, so CPU-bound work is limited by the GIL.
-- **Benchmark numbers are one run on one machine**, with host processes rather than Compose, and were not rerun after the latest changes (see [Benchmark](#benchmark)).
+- **Benchmark numbers come from one machine**, with host processes rather than Compose. The `noop` table is one run per level and predates v0.1.0 (see [Benchmark](#benchmark)).
 
 ## License
 
