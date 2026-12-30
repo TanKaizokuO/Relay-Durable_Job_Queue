@@ -1,6 +1,7 @@
 import asyncio
 import math
 import os
+import random
 import socket
 from typing import Any
 
@@ -16,12 +17,14 @@ async def noop_handler(job: Job) -> None:
     pass
 
 
-def make_delay_handler(ms: float) -> Handler:
-    if not math.isfinite(ms) or ms < 0:
-        raise ValueError("delay must be a finite, non-negative number of milliseconds")
+def make_delay_handler(ms: float, max_ms: float | None = None) -> Handler:
+    """Await `ms` milliseconds, or a uniformly random time from `ms` to `max_ms`."""
+    high = ms if max_ms is None else max_ms
+    if not (math.isfinite(ms) and math.isfinite(high) and 0 <= ms <= high):
+        raise ValueError("delay must be a finite, non-negative number of milliseconds or range")
 
     async def delay_handler(job: Job) -> None:
-        await asyncio.sleep(ms / 1000)
+        await asyncio.sleep(random.uniform(ms, high) / 1000)
 
     return delay_handler
 
@@ -68,7 +71,8 @@ def get_handler(spec: str) -> Handler:
             raise ValueError(f"invalid handler specification: {spec}") from exc
     if spec.startswith("delay:"):
         try:
-            return make_delay_handler(float(spec.removeprefix("delay:")))
+            low, dash, high = spec.removeprefix("delay:").partition("-")
+            return make_delay_handler(float(low), float(high) if dash else None)
         except ValueError as exc:
             raise ValueError(f"invalid handler specification: {spec}") from exc
     raise ValueError(f"invalid handler specification: {spec}")

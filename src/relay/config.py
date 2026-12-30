@@ -35,10 +35,12 @@ class Settings:
     job_timeout_s: float = 30.0
     rate_limit: float = 200.0
     rate_burst: int = 400
+    pool_size: int | None = None  # None: each command picks its own
 
     @classmethod
     def from_env(cls) -> "Settings":
         defaults = cls()
+        pool_size = os.getenv("RELAY_POOL_SIZE")
         return cls(
             redis_url=os.getenv("RELAY_REDIS_URL", defaults.redis_url),
             postgres_dsn=os.getenv("RELAY_POSTGRES_DSN", defaults.postgres_dsn),
@@ -55,4 +57,5 @@ class Settings:
             rate_burst=_positive_int(
                 "RELAY_RATE_BURST", os.getenv("RELAY_RATE_BURST", str(defaults.rate_burst))
             ),
+            pool_size=None if pool_size is None else _positive_int("RELAY_POOL_SIZE", pool_size),
         )

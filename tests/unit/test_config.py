@@ -17,6 +17,7 @@ def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "RELAY_JOB_TIMEOUT_S",
         "RELAY_RATE_LIMIT",
         "RELAY_RATE_BURST",
+        "RELAY_POOL_SIZE",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -43,6 +44,7 @@ def test_environment_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
         "RELAY_JOB_TIMEOUT_S": "7.5",
         "RELAY_RATE_LIMIT": "12.5",
         "RELAY_RATE_BURST": "30",
+        "RELAY_POOL_SIZE": "20",
     }
     for name, value in values.items():
         monkeypatch.setenv(name, value)
@@ -56,6 +58,7 @@ def test_environment_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
         job_timeout_s=7.5,
         rate_limit=12.5,
         rate_burst=30,
+        pool_size=20,
     )
 
 
@@ -78,6 +81,8 @@ def test_worker_and_rate_defaults_are_unchanged(clean_env: None) -> None:
         ("RELAY_RATE_BURST", "0"),
         ("RELAY_RATE_BURST", "1.5"),
         ("RELAY_RATE_BURST", "many"),
+        ("RELAY_POOL_SIZE", "0"),
+        ("RELAY_POOL_SIZE", ""),
     ],
 )
 def test_invalid_worker_and_rate_values(

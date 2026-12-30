@@ -7,7 +7,7 @@ external side effects cannot be made atomic by this store.
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from datetime import datetime
-from typing import Any
+from typing import Any, LiteralString
 from uuid import UUID
 
 import psycopg
@@ -25,6 +25,31 @@ _transaction: ContextVar[AsyncConnection[Any]] = ContextVar("relay_transaction")
 # every process that creates tables takes this transaction-scoped advisory lock first.
 SCHEMA_LOCK_KEY = 7_204_001
 
+# Schema changes in order; a migration's version is its position, starting at 1. Append
+# new ones and never edit a released one. All pending migrations run in one transaction,
+# so none may use a statement PostgreSQL forbids there (CREATE INDEX CONCURRENTLY).
+MIGRATIONS: tuple[tuple[LiteralString, ...], ...] = (
+    # 1: the v0.1.0 tables. IF NOT EXISTS adopts a database that already has them.
+    (
+        """
+        CREATE TABLE IF NOT EXISTS completions (
+            job_id uuid PRIMARY KEY,
+            worker text,
+            completed_at timestamptz NOT NULL DEFAULT now()
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS dead_letters (
+            job_id uuid PRIMARY KEY,
+            job jsonb NOT NULL,
+            error text NOT NULL,
+            failed_at timestamptz NOT NULL DEFAULT now(),
+            replayed_at timestamptz
+        )
+        """,
+    ),
+)
+
 
 def current_tx() -> AsyncConnection[Any]:
     """Return the connection for the current effect, or raise LookupError."""
@@ -36,28 +61,30 @@ class PostgresStore:
         self.pool = pool
 
     async def create_schema(self) -> None:
+        """Create the schema, or upgrade it by applying the migrations not yet recorded.
+
+        Safe to run again and from several processes at once.
+        """
         async with self.pool.connection() as connection, connection.transaction():
             await connection.execute("SELECT pg_advisory_xact_lock(%s)", (SCHEMA_LOCK_KEY,))
             await connection.execute(
                 """
-                CREATE TABLE IF NOT EXISTS completions (
-                    job_id uuid PRIMARY KEY,
-                    worker text,
-                    completed_at timestamptz NOT NULL DEFAULT now()
+                CREATE TABLE IF NOT EXISTS relay_migrations (
+                    version integer PRIMARY KEY,
+                    applied_at timestamptz NOT NULL DEFAULT now()
                 )
                 """
             )
-            await connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS dead_letters (
-                    job_id uuid PRIMARY KEY,
-                    job jsonb NOT NULL,
-                    error text NOT NULL,
-                    failed_at timestamptz NOT NULL DEFAULT now(),
-                    replayed_at timestamptz
+            cursor = await connection.execute("SELECT version FROM relay_migrations")
+            applied = {row[0] for row in await cursor.fetchall()}
+            for version, statements in enumerate(MIGRATIONS, start=1):
+                if version in applied:
+                    continue
+                for statement in statements:
+                    await connection.execute(statement)
+                await connection.execute(
+                    "INSERT INTO relay_migrations (version) VALUES (%s)", (version,)
                 )
-                """
-            )
 
     async def execute_once(self, job: Job, effect: Callable[[], Awaitable[None]]) -> bool:
         """Run the effect and record completion in one transaction.
